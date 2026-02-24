@@ -10,3 +10,5 @@ agent-framework-azure-ai
 opentelemetry-semantic-conventions-ai==0.4.13
 # Entra ID / JWT validation for the FastAPI backend
 fastapi-azure-auth>=5.0.0
+# SEC EDGAR ownership data for FOCI risk assessment
+edgartools

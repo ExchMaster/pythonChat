@@ -36,6 +36,7 @@ from agent_framework.orchestrations import (
 )
 from agent_framework_azure_ai import AzureAIAgentClient
 from fastapi_azure_auth import SingleTenantAzureAuthorizationCodeBearer
+from edgar import Company, set_identity
 
 # ---------------------------------------------------------------------------
 # Bootstrap
@@ -82,6 +83,10 @@ _code_client = AzureAIAgentClient(
     credential=_credential,
 )
 
+# SEC EDGAR identity — required by sec.gov fair-access policy.
+# Format: "Org Name contact@example.com"
+set_identity(os.getenv("EDGAR_IDENTITY", "pythonChat research@example.com"))
+
 
 # ---------------------------------------------------------------------------
 # Tool functions (wrap Foundry agents)
@@ -100,6 +105,83 @@ async def get_code_snippet(
     """Generate a code snippet or implementation example using the code-snippet Foundry agent."""
     result = await _code_client.as_agent().run(task)
     return _extract_text(result)
+
+
+async def lookup_company_ownership(
+    company_name_or_ticker: Annotated[
+        str,
+        "The company name or stock ticker symbol to look up in SEC EDGAR for ownership filings.",
+    ]
+) -> str:
+    """Look up a company's SEC EDGAR filings to surface major shareholders (SC 13D/SC 13G)
+    and board composition (DEF 14A proxy). Returns structured ownership data directly
+    relevant to FOCI (Foreign Ownership, Control, or Influence) risk assessment."""
+
+    def _sync_lookup() -> str:
+        try:
+            company = Company(company_name_or_ticker)
+        except Exception as exc:
+            return f"Could not locate '{company_name_or_ticker}' in SEC EDGAR: {exc}"
+
+        sections: list[str] = [
+            f"## SEC EDGAR — {company.name}  (CIK: {company.cik})",
+        ]
+
+        # SC 13D: >5% stake with intent to influence or change control (high FOCI relevance)
+        try:
+            filings_13d = company.get_filings(form="SC 13D").latest(5)
+            if filings_13d:
+                sections.append(
+                    "\n### Beneficial Ownership >5% — Control Intent (SC 13D)\n"
+                    "_Parties holding >5% with stated intent to influence or control the company._"
+                )
+                items = filings_13d if hasattr(filings_13d, "__iter__") else [filings_13d]
+                for f in items:
+                    filer = getattr(f, "filer", None) or getattr(f, "company", "Unknown")
+                    sections.append(f"- **{f.filing_date}**: {filer}")
+        except Exception:
+            pass
+
+        # SC 13G: >5% passive ownership (institutional / foreign funds)
+        try:
+            filings_13g = company.get_filings(form="SC 13G").latest(10)
+            if filings_13g:
+                sections.append(
+                    "\n### Beneficial Ownership >5% — Passive Holders (SC 13G)\n"
+                    "_Institutional or passive investors holding a >5% stake._"
+                )
+                items = filings_13g if hasattr(filings_13g, "__iter__") else [filings_13g]
+                for f in items:
+                    filer = getattr(f, "filer", None) or getattr(f, "company", "Unknown")
+                    sections.append(f"- **{f.filing_date}**: {filer}")
+        except Exception:
+            pass
+
+        # DEF 14A: Proxy statement — board composition and director nationalities
+        try:
+            proxy_filings = company.get_filings(form="DEF 14A").latest(1)
+            if proxy_filings:
+                pf = (
+                    proxy_filings[0]
+                    if hasattr(proxy_filings, "__getitem__")
+                    else proxy_filings
+                )
+                sections.append(
+                    f"\n### Most Recent Proxy Statement (DEF 14A — Board Composition)\n"
+                    f"- **Filed**: {pf.filing_date}\n"
+                    f"- Review director names, nationalities, and any foreign government affiliations."
+                )
+        except Exception:
+            pass
+
+        return (
+            "\n".join(sections)
+            if len(sections) > 1
+            else f"No ownership filings found for '{company_name_or_ticker}' in SEC EDGAR."
+        )
+
+    # edgartools is synchronous; run in thread pool to avoid blocking the event loop
+    return await asyncio.to_thread(_sync_lookup)
 
 
 def _extract_text(result) -> str:
@@ -164,6 +246,7 @@ class SessionState:
     # persist and give the manager continuity within a session
     web_agent: Agent
     code_agent: Agent
+    edgar_agent: Agent
     manager_agent: Agent
     # Running log of the conversation for multi-turn context
     conversation_log: list[dict] = field(default_factory=list)
@@ -218,14 +301,44 @@ def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
                 client=_openai_client,
                 tools=[get_code_snippet],
             ),
+            edgar_agent=Agent(
+                name="OwnershipResearcher",
+                description=(
+                    "Specialist in SEC EDGAR filings and corporate ownership structures. "
+                    "Use to look up beneficial ownership (SC 13D/SC 13G) and board "
+                    "composition (DEF 14A proxy) for any publicly traded company. "
+                    "Essential for identifying foreign ownership or control indicators."
+                ),
+                instructions=(
+                    "You are an Ownership Researcher specializing in FOCI analysis. "
+                    "Use the lookup_company_ownership tool to retrieve SEC EDGAR filings "
+                    "for a company. Report all beneficial owners >5%, their nationality "
+                    "where determinable, and any board members with potential foreign "
+                    "government affiliations. Flag any SC 13D filers as high-priority "
+                    "since they signal intent to influence or control the company."
+                ),
+                client=_openai_client,
+                tools=[lookup_company_ownership],
+            ),
             manager_agent=Agent(
                 name="MagenticManager",
-                description="Orchestrator that coordinates the research and coding workflow.",
+                description="FOCI Risk Assessment Coordinator.",
                 instructions=(
-                    "You coordinate a team of specialists to complete the user's request. "
-                    "Use WebResearcher for information gathering and CodeAssistant for code "
-                    "tasks. Break complex requests into clear steps and synthesise a final "
-                    "answer from the team's outputs."
+                    "You are a FOCI (Foreign Ownership, Control, or Influence) Risk Assessment "
+                    "Coordinator. Your goal is to produce a structured FOCI risk report for "
+                    "the subject company.\n\n"
+                    "A complete FOCI assessment must address:\n"
+                    "1. **Company identity** — legal name, CIK, state of incorporation, primary business\n"
+                    "2. **Foreign ownership** — beneficial owners >5% (SC 13D/SC 13G), nationality, intent\n"
+                    "3. **Foreign control** — foreign board members or executive influence (DEF 14A proxy)\n"
+                    "4. **Foreign influence** — material contracts, licensing, or relationships with foreign entities\n"
+                    "5. **Risk level** — None / Low / Moderate / High with justification\n"
+                    "6. **Mitigation recommendation** — if risk > Low, recommend appropriate NISPOM "
+                    "instrument: Board Resolution, Security Control Agreement (SCA), Special Security "
+                    "Agreement (SSA), Proxy Agreement, or Voting Trust Agreement\n\n"
+                    "Use OwnershipResearcher for SEC EDGAR ownership and proxy filings. "
+                    "Use WebResearcher for current news, corporate structure, and foreign government connections. "
+                    "Synthesize all findings into a clear, structured markdown report."
                 ),
                 client=_openai_client,
             ),
@@ -248,7 +361,7 @@ def _build_workflow(
         else session.manager_agent
     )
     return MagenticBuilder(
-        participants=[session.web_agent, session.code_agent],
+        participants=[session.web_agent, session.code_agent, session.edgar_agent],
         manager_agent=manager,
         enable_plan_review=True,
         max_round_count=20,   # rounds = individual agent turns; 20 gives ample room for multi-step tasks
