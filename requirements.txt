@@ -1,0 +1,10 @@
+# Install with: pip install -r requirements.txt --pre
+# (--pre is required while agent-framework is in public preview)
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-dotenv>=1.0.0
+azure-identity>=1.19.0
+agent-framework
+agent-framework-azure-ai
+# Pin OTel AI conventions to avoid AttributeError: SpanAttributes.LLM_SYSTEM
+opentelemetry-semantic-conventions-ai==0.4.13

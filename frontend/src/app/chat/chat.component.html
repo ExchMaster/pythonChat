@@ -1,0 +1,31 @@
+<div class="chat-shell">
+  <header class="chat-header">
+    <span>Python Chat</span>
+    <span class="thread">Session: {{ threadId.slice(0, 8) }}…</span>
+  </header>
+
+  <section #messageList class="message-list">
+    <div *ngFor="let msg of messages" class="bubble-row" [class.user-row]="msg.role === 'user'">
+      <div class="bubble" [class.user]="msg.role === 'user'" [class.assistant]="msg.role === 'assistant'">
+        {{ msg.text }}
+      </div>
+    </div>
+    <div *ngIf="loading" class="bubble-row">
+      <div class="bubble assistant typing">▪ ▪ ▪</div>
+    </div>
+  </section>
+
+  <footer class="input-bar">
+    <textarea
+      #chatInput
+      [(ngModel)]="inputText"
+      (keydown)="onKeyDown($event)"
+      [disabled]="loading"
+      rows="2"
+      placeholder="Type a message… (Enter to send, Shift+Enter for newline)"
+    ></textarea>
+    <button (click)="send()" [disabled]="loading || !inputText.trim()">
+      Send
+    </button>
+  </footer>
+</div>
