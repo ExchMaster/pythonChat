@@ -1,8 +1,8 @@
-# pythonChat — Magentic Orchestration Demo
+# pythonChat — FOCI Risk Assessment Demo
 
-> **Demonstration purposes only.** This project is a learning sample showing how to build a local chat app with the Microsoft Agent Framework's Magentic orchestration, Azure OpenAI, and Azure AI Foundry. It is not intended for production use — there is no rate limiting and conversation state is held in memory only.
+> **Demonstration purposes only.** This project is a learning sample showing how to build a FOCI (Foreign Ownership, Control, or Influence) risk assessment tool using the Microsoft Agent Framework's Magentic orchestration, Azure OpenAI, Azure AI Foundry, and SEC EDGAR. It is not intended for production use — there is no rate limiting and conversation state is held in memory only.
 
-A local chat app — FastAPI backend + Angular UI — powered by the **Microsoft Agent Framework** Magentic orchestrator. A manager agent plans, delegates to specialist agents, and synthesises a final answer. Users approve (or revise) the plan before execution begins.
+A local chat app — FastAPI backend + Angular UI — that performs **FOCI risk assessments** using the **Microsoft Agent Framework** Magentic orchestrator. A manager agent plans a structured assessment, delegates to specialist agents (web research, SEC EDGAR ownership lookup, code assistance), and synthesises a final FOCI risk report with a risk level and NISPOM mitigation recommendation. Users approve (or revise) the plan before execution begins.
 
 ---
 
@@ -33,16 +33,19 @@ FastAPI  (uvicorn, port 8000)
   ├─ SessionState (keyed by oid:thread_id)
   │    ├─ web_agent    (WebResearcher)
   │    ├─ code_agent   (CodeAssistant)
-  │    └─ manager_agent (MagenticManager) ← wrapped by _InstrumentedManagerAgent
+  │    ├─ edgar_agent  (OwnershipResearcher)
+  │    └─ manager_agent (MagenticManager / FOCI Coordinator) ← _InstrumentedManagerAgent
   │
   └─ Magentic Workflow (fresh per request)
        │
        ├─ MagenticOrchestrator
-       │    ├─ StandardMagenticManager  → Azure OpenAI (planning + coordination)
+       │    ├─ StandardMagenticManager  → Azure OpenAI (FOCI planning + coordination)
        │    ├─ WebResearcher            → tool: search_web()
        │    │    └─ AzureAIAgentClient  → Foundry agent (Bing-grounded)
-       │    └─ CodeAssistant            → tool: get_code_snippet()
-       │         └─ AzureAIAgentClient  → Foundry agent (code generation)
+       │    ├─ CodeAssistant            → tool: get_code_snippet()
+       │    │    └─ AzureAIAgentClient  → Foundry agent (code generation)
+       │    └─ OwnershipResearcher      → tool: lookup_company_ownership()
+       │         └─ edgartools          → SEC EDGAR (SC 13D/G, DEF 14A)
        │
        └─ ResponseStream → SSE → Angular
 
@@ -67,7 +70,7 @@ Magentic is a multi-agent orchestration pattern. Each request goes through two l
 ### Inner loop (execution)
 Each round:
 1. `StandardMagenticManager.create_progress_ledger()` — one LLM call to evaluate progress and decide who speaks next (`MagenticProgressLedger`)
-2. The selected agent (`WebResearcher` or `CodeAssistant`) is invoked; it calls its Foundry tool and streams output
+2. The selected agent (`WebResearcher`, `CodeAssistant`, or `OwnershipResearcher`) is invoked; it calls its tool and streams output
 3. The output is broadcast to all participants for context
 4. If stalling is detected after `max_stall_count` rounds, the manager replans
 5. When `is_request_satisfied` is true, `prepare_final_answer()` synthesises the final reply
@@ -76,7 +79,7 @@ Each round:
 
 ```python
 MagenticBuilder(
-    participants=[web_agent, code_agent],
+    participants=[web_agent, code_agent, edgar_agent],
     manager_agent=manager_agent,        # wrapped by _InstrumentedManagerAgent
     enable_plan_review=True,            # pause for human approval after planning
     max_round_count=20,                 # individual agent turns (safety ceiling)
@@ -279,9 +282,15 @@ AZURE_API_CLIENT_ID=<backend-api-client-id>
 # Optional
 LOG_LEVEL=DEBUG          # WARNING by default; DEBUG shows per-round agent activity
 CORS_ORIGINS=http://localhost:4200   # comma-separated for multiple origins
+
+# SEC EDGAR identity — required by sec.gov fair-access policy
+# Format: "Organization Name contact@yourdomain.com"
+EDGAR_IDENTITY=Your Org Name contact@yourdomain.com
 ```
 
 Also update `frontend/src/environments/environment.ts` — see [Authentication](#authentication).
+
+> **`EDGAR_IDENTITY`** is required by SEC EDGAR's [fair-access policy](https://www.sec.gov/os/accessing-edgar-data). Use a real contact address so the SEC can reach you if your usage pattern needs attention. A default placeholder is used if the variable is omitted, which is fine for local testing.
 
 ---
 
@@ -329,5 +338,7 @@ Frontend at `http://localhost:4200`.
 - Conversation history resets when the backend restarts (in-memory only).
 - The `opentelemetry-semantic-conventions-ai` package is pinned to `0.4.13` — version `0.4.14` removed `SpanAttributes.LLM_SYSTEM` which the agent framework depends on at import time.
 - `_InstrumentedManagerAgent` intercepts calls by position (call #1 = facts, #2 = plan, etc.). If a future agent-framework version changes the call order inside `plan()` or `replan()`, the labels may need updating.
+- `lookup_company_ownership` runs `edgartools` synchronously via `asyncio.to_thread` so it does not block the FastAPI event loop. It pulls SC 13D (>5% control-intent stakes), SC 13G (>5% passive holders), and DEF 14A (board composition) from SEC EDGAR.
+- FOCI risk levels (None / Low / Moderate / High) and mitigation recommendations (Board Resolution, SCA, SSA, Proxy Agreement, Voting Trust) produced by this tool are AI-generated and **must be reviewed by a qualified Facility Security Officer (FSO) or legal counsel** before any action is taken.
 
 
