@@ -7,27 +7,76 @@
     </div>
   </header>
 
+  <!-- Message history + live streaming area -->
   <section #messageList class="message-list">
+
+    <!-- Completed conversation messages -->
     <div *ngFor="let msg of messages" class="bubble-row" [class.user-row]="msg.role === 'user'">
       <div class="bubble" [class.user]="msg.role === 'user'" [class.assistant]="msg.role === 'assistant'">
-        {{ msg.text }}
+        <ng-container *ngIf="msg.role === 'assistant'; else plainText">
+          <markdown [data]="msg.text" class="md-content"></markdown>
+        </ng-container>
+        <ng-template #plainText>{{ msg.text }}</ng-template>
       </div>
     </div>
-    <div *ngIf="loading" class="bubble-row">
-      <div class="bubble assistant typing">▪ ▪ ▪</div>
+
+    <!-- Live agent-work blocks (streaming) -->
+    <ng-container *ngIf="streamingBlocks.length > 0">
+      <div *ngFor="let block of streamingBlocks; let last = last" class="bubble-row">
+        <div class="bubble agent-work" [class.typing-active]="last && isStreaming">
+          <div class="agent-speaker">{{ block.speakerName }}</div>
+          <markdown [data]="block.text" class="md-content"></markdown>
+        </div>
+      </div>
+    </ng-container>
+
+    <!-- Initial spinner before first agent output arrives -->
+    <div *ngIf="loading && isStreaming && streamingBlocks.length === 0" class="bubble-row">
+      <div class="bubble replan-banner">
+        {{ statusText || 'Thinking…' }}
+      </div>
     </div>
+
   </section>
 
+  <!-- Plan review gate -->
+  <div *ngIf="isAwaitingReview" class="plan-review-panel">
+    <div class="plan-review-header">
+      <strong>Plan ready for your review</strong>
+      <span class="plan-hint">Approve to execute, or revise before the agents begin.</span>
+    </div>
+    <pre class="plan-text">{{ pendingPlanText }}</pre>
+    <div class="plan-actions">
+      <button class="btn-approve" (click)="approvePlan()">Approve &amp; Execute</button>
+      <button class="btn-revise-toggle" (click)="showReviseInput = !showReviseInput">
+        {{ showReviseInput ? 'Cancel' : 'Revise Plan' }}
+      </button>
+    </div>
+    <div *ngIf="showReviseInput" class="revise-section">
+      <textarea
+        [(ngModel)]="reviewFeedback"
+        placeholder="Describe how you'd like the plan changed…"
+        rows="3"
+      ></textarea>
+      <button
+        class="btn-send-revise"
+        (click)="revisePlan()"
+        [disabled]="!reviewFeedback.trim()"
+      >Send Revision</button>
+    </div>
+  </div>
+
+  <!-- Input bar -->
   <footer class="input-bar">
     <textarea
       #chatInput
       [(ngModel)]="inputText"
       (keydown)="onKeyDown($event)"
-      [disabled]="loading"
+      [disabled]="loading || isAwaitingReview"
       rows="2"
       placeholder="Type a message… (Enter to send, Shift+Enter for newline)"
     ></textarea>
-    <button (click)="send()" [disabled]="loading || !inputText.trim()">
+    <button (click)="send()" [disabled]="loading || isAwaitingReview || !inputText.trim()">
       Send
     </button>
   </footer>

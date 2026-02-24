@@ -1,16 +1,35 @@
+import asyncio
+import json
+import logging
 import os
+import time
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from typing import Annotated, Any, AsyncGenerator, cast
+
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("magentic")
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Security
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from typing import Annotated
-
 from azure.identity.aio import DefaultAzureCredential
-from agent_framework import Agent, AgentSession, BaseContextProvider, InMemoryHistoryProvider
+from agent_framework import Agent, AgentResponseUpdate, WorkflowEvent
 from agent_framework.azure import AzureOpenAIChatClient
+from agent_framework.orchestrations import (
+    MagenticBuilder,
+    MagenticOrchestratorEvent,
+    MagenticOrchestratorEventType,
+    MagenticPlanReviewRequest,
+    MagenticProgressLedger,
+)
 from agent_framework_azure_ai import AzureAIAgentClient
 from fastapi_azure_auth import SingleTenantAzureAuthorizationCodeBearer
 
@@ -18,10 +37,6 @@ from fastapi_azure_auth import SingleTenantAzureAuthorizationCodeBearer
 # Bootstrap
 # ---------------------------------------------------------------------------
 load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
-
-# Shared constant — ties InMemoryHistoryProvider to PruningProvider
-HISTORY_SOURCE_ID = "memory"
-MAX_HISTORY_MESSAGES = 20
 
 # Singleton async credential — reused for every Azure service call
 _credential = DefaultAzureCredential()
@@ -48,47 +63,31 @@ azure_scheme = SingleTenantAzureAuthorizationCodeBearer(
     },
 )
 
-# Singleton Foundry client — wraps your existing Bing-grounded agent
+# Foundry clients — singletons for connection/credential reuse.
+# Do NOT call .as_agent() here: a singleton Agent holds one persistent thread,
+# causing the same query to accumulate repeatedly across Magentic rounds.
+# Instead, call .as_agent() fresh inside each tool function so every invocation
+# gets its own isolated Foundry thread.
 _foundry_client = AzureAIAgentClient(
     project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
     agent_id=os.environ["AZURE_AI_WEB_AGENT_ID"],
     credential=_credential,
 )
-_foundry_agent = _foundry_client.as_agent()
-
-# Singleton Foundry client — wraps the code-snippet agent
 _code_client = AzureAIAgentClient(
     project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
     agent_id=os.environ["AZURE_AI_CODE_AGENT_ID"],
     credential=_credential,
 )
-_code_agent = _code_client.as_agent()
 
 
 # ---------------------------------------------------------------------------
-# Pruning context provider
-# ---------------------------------------------------------------------------
-class PruningProvider(BaseContextProvider):
-    """After each turn, trims the in-memory history to MAX_HISTORY_MESSAGES."""
-
-    def __init__(self, source_id: str, max_messages: int):
-        super().__init__(source_id)
-        self._max = max_messages
-
-    async def after_run(self, *, agent, session: AgentSession, context, state: dict):
-        messages = state.get("messages", [])
-        if len(messages) > self._max:
-            state["messages"] = messages[-self._max:]
-
-
-# ---------------------------------------------------------------------------
-# Foundry tools
+# Tool functions (wrap Foundry agents)
 # ---------------------------------------------------------------------------
 async def search_web(
     query: Annotated[str, "A search query to look up current information on the web."]
 ) -> str:
     """Search the web for current information using the Bing-grounded Foundry agent."""
-    result = await _foundry_agent.run(query)
+    result = await _foundry_client.as_agent().run(query)
     return _extract_text(result)
 
 
@@ -96,42 +95,11 @@ async def get_code_snippet(
     task: Annotated[str, "A description of the coding task or the code example you need."]
 ) -> str:
     """Generate a code snippet or implementation example using the code-snippet Foundry agent."""
-    result = await _code_agent.run(task)
+    result = await _code_client.as_agent().run(task)
     return _extract_text(result)
 
 
-# ---------------------------------------------------------------------------
-# Singleton agent (stateless — sessions carry the state)
-# ---------------------------------------------------------------------------
-_agent = Agent(
-    client=_openai_client,
-    instructions=(
-        "You are a helpful assistant. "
-        "When you need current information from the web — such as news, live data, "
-        "or anything that may have changed recently — use the search_web tool. "
-        "When the user asks for code examples, implementation snippets, or how to write "
-        "specific code — use the get_code_snippet tool."
-    ),
-    tools=[search_web, get_code_snippet],
-    context_providers=[
-        InMemoryHistoryProvider(HISTORY_SOURCE_ID),
-        PruningProvider(HISTORY_SOURCE_ID, MAX_HISTORY_MESSAGES),
-    ],
-)
-
-# Per-browser-session store:  thread_id -> AgentSession
-_sessions: dict[str, AgentSession] = {}
-
-
-def _get_or_create_session(thread_id: str) -> AgentSession:
-    """Return the existing AgentSession for this thread, or create a new one."""
-    if thread_id not in _sessions:
-        _sessions[thread_id] = _agent.create_session()
-    return _sessions[thread_id]
-
-
 def _extract_text(result) -> str:
-    """Pull the reply string out of whatever agent.run() returns."""
     if hasattr(result, "content"):
         return result.content
     if hasattr(result, "text"):
@@ -139,12 +107,399 @@ def _extract_text(result) -> str:
     return str(result)
 
 
+class _InstrumentedManagerAgent:
+    """Wraps the Magentic manager's LLM agent to emit live status updates
+    during planning phases.  The wrapper is transparent — all attributes are
+    forwarded to the inner agent; only ``run()`` is intercepted.
+
+    Call sequence inside ``StandardMagenticManager``:
+      #1  plan()   → facts gathering       → label: \"🔍 Gathering facts…\"
+      #2  plan()   → plan creation         → label: \"📋 Creating plan…\"
+      #3  replan() → update facts          → label: \"🔄 Updating facts…\"
+      #4  replan() → update plan           → label: \"📋 Revising plan…\"
+      3+  create_progress_ledger (rounds)  → label: \"⚙️ Evaluating progress…\"
+      last prepare_final_answer            → label: \"✍️ Synthesizing answer…\"
+
+    Because progress-ledger calls are already surfaced by ``PROGRESS_LEDGER_UPDATED``
+    events, we only need to label the planning calls (1-2) and the final-answer call.
+    We detect the final-answer call via a flag set by the caller.
+    """
+
+    _PLANNING_LABELS: dict[int, str] = {
+        1: "🔍 Gathering facts about your request…",
+        2: "📋 Creating a step-by-step plan…",
+        3: "🔄 Updating facts based on feedback…",
+        4: "📋 Revising the plan…",
+    }
+
+    def __init__(self, inner: Any, status_queue: "asyncio.Queue[dict]") -> None:
+        self._inner = inner
+        self._queue = status_queue
+        self._call_count = 0
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    async def run(self, messages: Any) -> Any:
+        self._call_count += 1
+        label = self._PLANNING_LABELS.get(
+            self._call_count,
+            "⚙️ Evaluating progress…",
+        )
+        await self._queue.put({"type": "status", "text": label})
+        log.debug("[instrumented] manager LLM call #%d — %s", self._call_count, label)
+        return await self._inner.run(messages)
+
+
+# ---------------------------------------------------------------------------
+# Session state — per user+thread
+# ---------------------------------------------------------------------------
+@dataclass
+class SessionState:
+    """Holds the agent instances and conversation log for one user+thread."""
+    # Participant agents — reused across turns so their internal threads
+    # persist and give the manager continuity within a session
+    web_agent: Agent
+    code_agent: Agent
+    manager_agent: Agent
+    # Running log of the conversation for multi-turn context
+    conversation_log: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class PendingReview:
+    """Holds a paused Magentic workflow awaiting human plan approval."""
+    workflow: Any
+    pending_event: WorkflowEvent
+    session_key: str
+    status_queue: "asyncio.Queue[dict] | None" = None
+
+
+# Keyed by "{user_oid}:{thread_id}"
+_sessions: dict[str, SessionState] = {}
+
+# Keyed by request_id (from WorkflowEvent.request_id)
+_pending_reviews: dict[str, PendingReview] = {}
+
+
+def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
+    key = f"{user_oid}:{thread_id}"
+    if key not in _sessions:
+        _sessions[key] = SessionState(
+            web_agent=Agent(
+                name="WebResearcher",
+                description=(
+                    "Specialist in research and information gathering. "
+                    "Use for questions about current events, live data, facts, or "
+                    "anything that may have changed recently."
+                ),
+                instructions=(
+                    "You are a Web Researcher. Find accurate, current information "
+                    "using the search_web tool. Summarise findings clearly."
+                ),
+                client=_openai_client,
+                tools=[search_web],
+            ),
+            code_agent=Agent(
+                name="CodeAssistant",
+                description=(
+                    "Specialist in writing, explaining, and demonstrating code. "
+                    "Use for any request involving code examples, implementation "
+                    "guidance, or technical how-to questions."
+                ),
+                instructions=(
+                    "You are a Code Assistant. Produce clear, working code examples "
+                    "and explanations using the get_code_snippet tool. Always include "
+                    "brief commentary explaining what the code does."
+                ),
+                client=_openai_client,
+                tools=[get_code_snippet],
+            ),
+            manager_agent=Agent(
+                name="MagenticManager",
+                description="Orchestrator that coordinates the research and coding workflow.",
+                instructions=(
+                    "You coordinate a team of specialists to complete the user's request. "
+                    "Use WebResearcher for information gathering and CodeAssistant for code "
+                    "tasks. Break complex requests into clear steps and synthesise a final "
+                    "answer from the team's outputs."
+                ),
+                client=_openai_client,
+            ),
+        )
+    return _sessions[key]
+
+
+def _build_workflow(
+    session: SessionState,
+    status_queue: "asyncio.Queue[dict] | None" = None,
+) -> Any:
+    """Create a fresh workflow per request for state isolation.
+    Agent instances are shared so their threads persist across turns.
+    When *status_queue* is provided the manager's LLM agent is wrapped with
+    ``_InstrumentedManagerAgent`` so every LLM call emits a live status update.
+    """
+    manager = (
+        _InstrumentedManagerAgent(session.manager_agent, status_queue)
+        if status_queue is not None
+        else session.manager_agent
+    )
+    return MagenticBuilder(
+        participants=[session.web_agent, session.code_agent],
+        manager_agent=manager,
+        enable_plan_review=True,
+        max_round_count=20,   # rounds = individual agent turns; 20 gives ample room for multi-step tasks
+        max_stall_count=5,    # consecutive turns with no progress before replanning
+        max_reset_count=3,    # full replan cycles allowed before giving up
+    ).build()
+
+
+def _build_task(message: str, conversation_log: list[dict]) -> str:
+    """Prepend conversation history so the manager has multi-turn context."""
+    if not conversation_log:
+        return message
+    history = "\n".join(
+        f"{'User' if e['role'] == 'user' else 'Assistant'}: {e['text']}"
+        for e in conversation_log[-10:]
+    )
+    return f"Previous conversation:\n{history}\n\nCurrent task: {message}"
+
+
+def _sse(payload: dict) -> str:
+    """Format a dict as a single SSE data line."""
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+async def _run_workflow_stream(
+    workflow: Any,
+    task_or_responses: Any,
+    session: SessionState,
+    is_continuation: bool = False,
+    status_queue: "asyncio.Queue[dict] | None" = None,
+) -> AsyncGenerator[str, None]:
+    """Drive a Magentic workflow and yield SSE strings.
+
+    When *status_queue* is provided (i.e. the workflow was built with an
+    ``_InstrumentedManagerAgent``), the loop polls every 50 ms so that status
+    updates pushed by the agent wrapper reach the client in real time — even
+    during the long silent gap while the manager calls the LLM for fact gathering
+    and planning.
+
+    Emits:
+      {"type": "status",       "text": "..."}
+      {"type": "agent_output", "executor_id": "...", "text": "...", "new_speaker": bool}
+      {"type": "orchestrator", "event": "plan_created"|"replanned", "text": "..."}
+      {"type": "progress",     ...ledger fields...}
+      {"type": "plan_review",  "request_id": "...", "plan": "..."}  — then stops
+      {"type": "complete",     "reply": "..."}
+      {"type": "error",        "detail": "..."}
+    """
+    round_count = 0
+    t_start = time.perf_counter()
+    phase = "continuation" if is_continuation else "initial"
+    log.debug("[magentic] workflow START (%s)", phase)
+
+    def _drain_queue() -> list[str]:
+        """Return SSE strings for any pending status updates (non-blocking)."""
+        chunks: list[str] = []
+        if status_queue is not None:
+            while True:
+                try:
+                    chunks.append(_sse(status_queue.get_nowait()))
+                except asyncio.QueueEmpty:
+                    break
+        return chunks
+
+    # poll_timeout: when we have a live status queue we wake up every 50 ms so
+    # that instrumented-agent status messages reach the client quickly even
+    # while we are awaiting the next workflow event.  When there is no queue we
+    # use None (block forever) which is equivalent to a plain async-for loop.
+    poll_timeout: float | None = 0.05 if status_queue is not None else None
+
+    try:
+        stream = (
+            workflow.run(responses=task_or_responses, stream=True)
+            if is_continuation
+            else workflow.run(task_or_responses, stream=True)
+        )
+
+        last_message_id: str | None = None
+        aiter = stream.__aiter__()
+        next_task: asyncio.Task = asyncio.create_task(aiter.__anext__())
+
+        try:
+            while True:
+                # ── Flush any queued status updates from the instrumented agent
+                for chunk in _drain_queue():
+                    yield chunk
+
+                done, _ = await asyncio.wait({next_task}, timeout=poll_timeout)
+
+                if not done:
+                    # Timed out — loop back and drain the queue again
+                    continue
+
+                # Task is done — unwrap result or handle termination
+                try:
+                    event = next_task.result()
+                except StopAsyncIteration:
+                    # Stream exhausted — flush any last status updates
+                    for chunk in _drain_queue():
+                        yield chunk
+                    break
+                except Exception as exc:
+                    elapsed = time.perf_counter() - t_start
+                    log.debug(
+                        "[magentic] workflow ERROR | rounds=%d | elapsed=%.1fs | %s",
+                        round_count, elapsed, exc,
+                    )
+                    yield _sse({"type": "error", "detail": str(exc)})
+                    break
+
+                # ── Status: manager starting a new coordination round ──────
+                if event.type == "superstep_started":
+                    round_num = event.iteration or 0
+                    yield _sse({"type": "status", "text": f"Round {round_num} — manager coordinating…"})
+
+                # ── Status: which agent is being invoked ────────────────────
+                elif event.type == "executor_invoked" and event.executor_id:
+                    yield _sse({"type": "status", "text": f"{event.executor_id} is working…"})
+
+                # ── Streaming agent output ──────────────────────────────────
+                elif event.type == "output" and isinstance(event.data, AgentResponseUpdate):
+                    if event.data.message_id != last_message_id:
+                        last_message_id = event.data.message_id
+                        round_count += 1
+                        elapsed = time.perf_counter() - t_start
+                        log.debug(
+                            "[magentic] round %d | agent=%-20s | elapsed=%.1fs",
+                            round_count,
+                            event.executor_id or "unknown",
+                            elapsed,
+                        )
+                        yield _sse({
+                            "type": "agent_output",
+                            "executor_id": event.executor_id or "",
+                            "text": "",
+                            "new_speaker": True,
+                        })
+                    yield _sse({
+                        "type": "agent_output",
+                        "executor_id": event.executor_id or "",
+                        "text": str(event.data),
+                        "new_speaker": False,
+                    })
+
+                # ── Magentic orchestrator lifecycle events ──────────────────
+                elif event.type == "magentic_orchestrator" and isinstance(event.data, MagenticOrchestratorEvent):
+                    orch_event: MagenticOrchestratorEvent = event.data
+                    if orch_event.event_type == MagenticOrchestratorEventType.PLAN_CREATED:
+                        plan_text = (
+                            orch_event.content.text
+                            if hasattr(orch_event.content, "text")
+                            else str(orch_event.content)
+                        )
+                        yield _sse({"type": "orchestrator", "event": "plan_created", "text": plan_text})
+
+                    elif orch_event.event_type == MagenticOrchestratorEventType.REPLANNED:
+                        new_plan = (
+                            orch_event.content.text
+                            if hasattr(orch_event.content, "text")
+                            else str(orch_event.content)
+                        )
+                        yield _sse({"type": "orchestrator", "event": "replanned", "text": new_plan})
+
+                    elif orch_event.event_type == MagenticOrchestratorEventType.PROGRESS_LEDGER_UPDATED and isinstance(orch_event.content, MagenticProgressLedger):
+                        ledger: MagenticProgressLedger = orch_event.content
+                        yield _sse({
+                            "type": "progress",
+                            "is_satisfied":   bool(ledger.is_request_satisfied.answer),
+                            "is_in_loop":     bool(ledger.is_in_loop.answer),
+                            "is_progressing": bool(ledger.is_progress_being_made.answer),
+                            "next_speaker":   str(ledger.next_speaker.answer),
+                            "instruction":    str(ledger.instruction_or_question.answer),
+                            "stall_reason":   ledger.is_in_loop.reason if ledger.is_in_loop.answer else "",
+                        })
+                        log.debug(
+                            "[magentic] progress | satisfied=%s | in_loop=%s | next=%s | instruction=%s",
+                            ledger.is_request_satisfied.answer,
+                            ledger.is_in_loop.answer,
+                            ledger.next_speaker.answer,
+                            ledger.instruction_or_question.answer,
+                        )
+
+                # ── Plan review — pause stream, await human decision ────────
+                elif event.type == "request_info" and event.request_type is MagenticPlanReviewRequest:
+                    event_data = cast(MagenticPlanReviewRequest, event.data)
+                    plan_text = (
+                        event_data.plan.text
+                        if hasattr(event_data.plan, "text")
+                        else str(event_data.plan)
+                    )
+                    session_key = next(
+                        (k for k, v in _sessions.items() if v is session), ""
+                    )
+                    _pending_reviews[event.request_id] = PendingReview(
+                        workflow=workflow,
+                        pending_event=event,
+                        session_key=session_key,
+                        status_queue=status_queue,
+                    )
+                    progress = (
+                        event_data.current_progress.to_dict()
+                        if event_data.current_progress is not None
+                        else None
+                    )
+                    yield _sse({
+                        "type": "plan_review",
+                        "request_id": event.request_id,
+                        "plan": plan_text,
+                        "current_progress": progress,
+                    })
+                    # Do NOT break/return here. The executor already returned after
+                    # emitting request_info, so the stream will exhaust naturally.
+                    # Letting it exhaust fires the cleanup hook which resets
+                    # workflow._is_running = False, allowing the /chat/review
+                    # endpoint to call workflow.run(responses=...) successfully.
+
+                # ── Final synthesised output ────────────────────────────────
+                elif event.type == "output":
+                    from agent_framework import Message
+                    messages = cast(list[Message], event.data)
+                    reply = messages[-1].text if messages else ""
+                    elapsed = time.perf_counter() - t_start
+                    log.debug(
+                        "[magentic] workflow COMPLETE | total_rounds=%d | total_time=%.1fs",
+                        round_count, elapsed,
+                    )
+                    yield _sse({"type": "complete", "reply": reply})
+
+                # Schedule the next event fetch
+                next_task = asyncio.create_task(aiter.__anext__())
+
+        finally:
+            # Always cancel the pending task to avoid resource leaks
+            if not next_task.done():
+                next_task.cancel()
+                try:
+                    await next_task
+                except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                    pass
+
+    except Exception as exc:
+        elapsed = time.perf_counter() - t_start
+        log.debug(
+            "[magentic] workflow ERROR | total_rounds=%d | total_time=%.1fs | error=%s",
+            round_count, elapsed, exc,
+        )
+        yield _sse({"type": "error", "detail": str(exc)})
+
+
 # ---------------------------------------------------------------------------
 # FastAPI app
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Load Entra ID OpenID configuration and signing keys at startup
     await azure_scheme.openid_config.load_config()
     yield
     await _foundry_client.close()
@@ -155,7 +510,6 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="PythonChat API",
     lifespan=lifespan,
-    # Disable interactive docs — the API surface should not be publicly browsable
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -165,7 +519,7 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:4200"],
     allow_methods=["GET", "POST"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
     allow_credentials=True,
 )
 
@@ -178,9 +532,11 @@ class ChatRequest(BaseModel):
     thread_id: str
 
 
-class ChatResponse(BaseModel):
-    reply: str
+class ReviewRequest(BaseModel):
     thread_id: str
+    request_id: str
+    action: str          # "approve" or "revise"
+    feedback: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -191,23 +547,81 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/chat", response_model=ChatResponse)
+@app.post("/chat")
 async def chat(
     body: ChatRequest,
     token=Security(azure_scheme, scopes=["user_impersonation"]),
 ):
+    """Start a new Magentic workflow run. Returns an SSE stream."""
     if not body.message.strip():
         raise HTTPException(status_code=400, detail="message must not be empty")
 
-    # Scope the session to the authenticated user so one user cannot access
-    # another user's conversation history via a guessed thread_id
+    user_oid = token.claims.get("oid", token.sub)
+    session = _get_or_create_session(user_oid, body.thread_id)
+    session.conversation_log.append({"role": "user", "text": body.message})
+
+    task = _build_task(body.message, session.conversation_log[:-1])
+    status_queue: asyncio.Queue[dict] = asyncio.Queue()
+    workflow = _build_workflow(session, status_queue)
+
+    async def event_stream():
+        reply = None
+        async for chunk in _run_workflow_stream(workflow, task, session, status_queue=status_queue):
+            yield chunk
+            try:
+                parsed = json.loads(chunk.removeprefix("data: ").strip())
+                if parsed.get("type") == "complete":
+                    reply = parsed.get("reply", "")
+            except Exception:
+                pass
+        if reply is not None:
+            session.conversation_log.append({"role": "assistant", "text": reply})
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")
+
+
+@app.post("/chat/review")
+async def review_plan(
+    body: ReviewRequest,
+    token=Security(azure_scheme, scopes=["user_impersonation"]),
+):
+    """Resume a paused Magentic workflow after human plan review."""
+    pending = _pending_reviews.pop(body.request_id, None)
+    if pending is None:
+        raise HTTPException(status_code=404, detail="No pending plan review with that request_id")
+
     user_oid = token.claims.get("oid", token.sub)
     session_key = f"{user_oid}:{body.thread_id}"
-    session = _get_or_create_session(session_key)
 
-    try:
-        result = await _agent.run(body.message, session=session)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    if pending.session_key != session_key:
+        raise HTTPException(status_code=403, detail="Plan review does not belong to this session")
 
-    return ChatResponse(reply=_extract_text(result), thread_id=body.thread_id)
+    event_data = cast(MagenticPlanReviewRequest, pending.pending_event.data)
+    if body.action == "approve":
+        responses = {body.request_id: event_data.approve()}
+    elif body.action == "revise":
+        if not body.feedback.strip():
+            raise HTTPException(status_code=400, detail="feedback required for revise action")
+        responses = {body.request_id: event_data.revise(body.feedback)}
+    else:
+        raise HTTPException(status_code=400, detail="action must be 'approve' or 'revise'")
+
+    session = _sessions.get(session_key)
+
+    async def event_stream():
+        reply = None
+        async for chunk in _run_workflow_stream(
+            pending.workflow, responses, session, is_continuation=True,
+            status_queue=pending.status_queue,
+        ):
+            yield chunk
+            try:
+                parsed = json.loads(chunk.removeprefix("data: ").strip())
+                if parsed.get("type") == "complete":
+                    reply = parsed.get("reply", "")
+            except Exception:
+                pass
+        if reply is not None and session is not None:
+            session.conversation_log.append({"role": "assistant", "text": reply})
+
+    return StreamingResponse(event_stream(), media_type="text/event-stream")

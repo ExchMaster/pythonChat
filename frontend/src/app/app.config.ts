@@ -18,12 +18,15 @@ import {
   MSALGuardConfigFactory,
   MSALInterceptorConfigFactory,
 } from './msal.config';
+import { provideMarkdown } from 'ngx-markdown';
 
 export const appConfig: ApplicationConfig = {
   providers: [
     provideZoneChangeDetection({ eventCoalescing: true }),
     // HttpClient with DI-based interceptor support (required for MsalInterceptor)
     provideHttpClient(withInterceptorsFromDi()),
+    // Markdown rendering
+    provideMarkdown(),
     // MSAL providers
     { provide: MSAL_INSTANCE, useFactory: MSALInstanceFactory },
     { provide: MSAL_GUARD_CONFIG, useFactory: MSALGuardConfigFactory },

@@ -1,22 +1,28 @@
-import { Component, OnInit, AfterViewChecked, ViewChild, ElementRef, ChangeDetectorRef } from '@angular/core';
+import { Component, OnInit, AfterViewChecked, OnDestroy, ViewChild, ElementRef, ChangeDetectorRef } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { CommonModule } from '@angular/common';
-import { ChatService } from '../services/chat.service';
-import { NgZone } from '@angular/core';
+import { Subscription } from 'rxjs';
 import { MsalService } from '@azure/msal-angular';
+import { MarkdownModule } from 'ngx-markdown';
+import { ChatService, SseEvent, OrchestratorEvent, ProgressEvent } from '../services/chat.service';
 
 export interface Message {
   role: 'user' | 'assistant';
   text: string;
 }
 
+export interface StreamingBlock {
+  speakerName: string;
+  text: string;
+}
+
 @Component({
   selector: 'app-chat',
-  imports: [CommonModule, FormsModule],
+  imports: [CommonModule, FormsModule, MarkdownModule],
   templateUrl: './chat.component.html',
   styleUrl: './chat.component.css',
 })
-export class ChatComponent implements OnInit, AfterViewChecked {
+export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
   @ViewChild('messageList') private messageList!: ElementRef<HTMLElement>;
   @ViewChild('chatInput') private chatInput!: ElementRef<HTMLTextAreaElement>;
 
@@ -26,16 +32,28 @@ export class ChatComponent implements OnInit, AfterViewChecked {
   threadId = '';
   displayName = '';
 
+  // Live agent-work blocks shown while the workflow executes
+  isStreaming = false;
+  streamingBlocks: StreamingBlock[] = [];
+  statusText = '';          // latest backend status line shown in the spinner / agent bubble
+  isReplanning = false;     // true briefly when stall triggers a replan
+  nextSpeaker = '';         // from progress ledger — who acts next
+  instruction = '';         // from progress ledger — what they must do
+
+  // Plan review gate
+  isAwaitingReview = false;
+  pendingPlanText = '';
+  pendingRequestId = '';
+  reviewFeedback = '';
+  showReviseInput = false;
+
+  private streamSub?: Subscription;
+
   constructor(
     private chatService: ChatService,
-    private ngZone: NgZone,
     private cdr: ChangeDetectorRef,
     private msalService: MsalService,
   ) {}
-
-  logout(): void {
-    this.msalService.logoutRedirect();
-  }
 
   ngOnInit(): void {
     let id = sessionStorage.getItem('chat_thread_id');
@@ -59,31 +77,170 @@ export class ChatComponent implements OnInit, AfterViewChecked {
     this.scrollToBottom();
   }
 
+  ngOnDestroy(): void {
+    this.streamSub?.unsubscribe();
+  }
+
+  logout(): void {
+    this.msalService.logoutRedirect();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Send
+  // ---------------------------------------------------------------------------
   send(): void {
     const text = this.inputText.trim();
-    if (!text || this.loading) return;
+    if (!text || this.loading || this.isAwaitingReview) return;
 
     this.messages.push({ role: 'user', text });
     this.inputText = '';
     this.loading = true;
+    this.isStreaming = true;
+    this.streamingBlocks = [];
     this.focusInput();
 
-    this.chatService.sendMessage(text, this.threadId).subscribe({
-      next: (res) => {
-        this.messages.push({ role: 'assistant', text: res.reply });
-        this.loading = false;
-        this.cdr.detectChanges();
-        this.focusInput();
-      },
-      error: (err) => {
-        this.messages.push({ role: 'assistant', text: `Error: ${err.message}` });
-        this.loading = false;
-        this.cdr.detectChanges();
-        this.focusInput();
-      },
+    this.streamSub = this.chatService.sendMessageStream(text, this.threadId).subscribe({
+      next: event => this.handleSseEvent(event),
+      error: err => this.handleStreamError(err),
+      complete: () => { this.loading = false; this.cdr.detectChanges(); },
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Plan review actions
+  // ---------------------------------------------------------------------------
+  approvePlan(): void {
+    this.isAwaitingReview = false;
+    this.showReviseInput = false;
+    this.loading = true;
+    this.isStreaming = true;
+    // Keep existing streamingBlocks — execution continues from where it paused
+
+    this.streamSub = this.chatService
+      .reviewPlan(this.threadId, this.pendingRequestId, 'approve')
+      .subscribe({
+        next: event => this.handleSseEvent(event),
+        error: err => this.handleStreamError(err),
+        complete: () => { this.loading = false; this.cdr.detectChanges(); },
+      });
+  }
+
+  revisePlan(): void {
+    if (!this.reviewFeedback.trim()) return;
+    const feedback = this.reviewFeedback;
+    this.isAwaitingReview = false;
+    this.showReviseInput = false;
+    this.reviewFeedback = '';
+    this.loading = true;
+    this.isStreaming = true;
+    this.streamingBlocks = [];   // clear — manager will re-plan from scratch
+
+    this.streamSub = this.chatService
+      .reviewPlan(this.threadId, this.pendingRequestId, 'revise', feedback)
+      .subscribe({
+        next: event => this.handleSseEvent(event),
+        error: err => this.handleStreamError(err),
+        complete: () => { this.loading = false; this.cdr.detectChanges(); },
+      });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Event handling
+  // ---------------------------------------------------------------------------
+  private handleSseEvent(event: SseEvent): void {
+    switch (event.type) {
+
+      case 'status':
+        this.statusText = event.text;
+        break;
+
+      case 'orchestrator': {
+        const oe = event as OrchestratorEvent;
+        this.isReplanning = oe.event === 'replanned';
+        this.statusText = oe.event === 'plan_created' ? '🧠 Plan created — executing…' : '🔁 Replanning — adjusting approach…';
+        break;
+      }
+
+      case 'progress': {
+        const pe = event as ProgressEvent;
+        this.nextSpeaker = pe.next_speaker;
+        this.instruction  = pe.instruction;
+        if (pe.is_in_loop) {
+          this.statusText = `⚠️ Stall detected — ${pe.stall_reason || 'adjusting approach…'}`;
+        } else if (pe.is_satisfied) {
+          this.statusText = '✅ Task complete — synthesising answer…';
+        } else {
+          this.statusText = pe.next_speaker
+            ? `➡️ ${pe.next_speaker}: ${pe.instruction}`
+            : pe.instruction;
+        }
+        break;
+      }
+
+      case 'agent_output':
+        if (event.new_speaker) {
+          // New agent taking over — start a fresh block
+          this.streamingBlocks = [
+            ...this.streamingBlocks,
+            { speakerName: event.executor_id, text: '' },
+          ];
+        } else if (event.text && this.streamingBlocks.length > 0) {
+          // Append chunk to the current speaker's block
+          const blocks = [...this.streamingBlocks];
+          const last = blocks[blocks.length - 1];
+          blocks[blocks.length - 1] = { ...last, text: last.text + event.text };
+          this.streamingBlocks = blocks;
+        }
+        break;
+
+      case 'plan_review':
+        // Pause execution — show the plan review gate
+        this.pendingPlanText = event.plan;
+        this.pendingRequestId = event.request_id;
+        this.isAwaitingReview = true;
+        this.isStreaming = false;
+        this.loading = false;
+        break;
+
+      case 'complete':
+        this.messages.push({ role: 'assistant', text: event.reply });
+        this.streamingBlocks = [];
+        this.statusText = '';
+        this.isReplanning = false;
+        this.nextSpeaker = '';
+        this.instruction = '';
+        this.isStreaming = false;
+        this.focusInput();
+        break;
+
+      case 'error':
+        this.messages.push({ role: 'assistant', text: `Error: ${event.detail}` });
+        this.streamingBlocks = [];
+        this.statusText = '';
+        this.isReplanning = false;
+        this.isStreaming = false;
+        this.loading = false;
+        break;
+    }
+    this.cdr.detectChanges();
+  }
+
+  private handleStreamError(err: Error): void {
+    this.messages.push({ role: 'assistant', text: `Error: ${err.message}` });
+    this.streamingBlocks = [];
+    this.statusText = '';
+    this.isReplanning = false;
+    this.nextSpeaker = '';
+    this.instruction = '';
+    this.isStreaming = false;
+    this.isAwaitingReview = false;
+    this.loading = false;
+    this.cdr.detectChanges();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Utilities
+  // ---------------------------------------------------------------------------
   onKeyDown(event: KeyboardEvent): void {
     if (event.key === 'Enter' && !event.shiftKey) {
       event.preventDefault();
@@ -99,8 +256,7 @@ export class ChatComponent implements OnInit, AfterViewChecked {
   }
 
   private focusInput(): void {
-    this.ngZone.runOutsideAngular(() =>
-      setTimeout(() => this.chatInput?.nativeElement?.focus(), 0)
-    );
+    setTimeout(() => this.chatInput?.nativeElement?.focus(), 0);
   }
 }
+

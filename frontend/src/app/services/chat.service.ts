@@ -1,26 +1,142 @@
 import { Injectable } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { MsalService } from '@azure/msal-angular';
 import { environment } from '../../environments/environment';
 
-export interface ChatRequest {
-  message: string;
-  thread_id: string;
+// ---------------------------------------------------------------------------
+// SSE event types emitted by the Magentic backend
+// ---------------------------------------------------------------------------
+export interface StatusEvent {
+  type: 'status';
+  text: string;
 }
 
-export interface ChatResponse {
-  reply: string;
-  thread_id: string;
+export interface OrchestratorEvent {
+  type: 'orchestrator';
+  event: 'plan_created' | 'replanned';
+  text: string;   // the plan/replan content
 }
+
+export interface ProgressEvent {
+  type: 'progress';
+  is_satisfied: boolean;
+  is_in_loop: boolean;
+  is_progressing: boolean;
+  next_speaker: string;
+  instruction: string;
+  stall_reason: string;
+}
+
+export interface AgentOutputEvent {
+  type: 'agent_output';
+  executor_id: string;
+  text: string;
+  new_speaker: boolean;
+}
+
+export interface PlanReviewEvent {
+  type: 'plan_review';
+  request_id: string;
+  plan: string;
+  current_progress: unknown;
+}
+
+export interface CompleteEvent {
+  type: 'complete';
+  reply: string;
+}
+
+export interface ErrorEvent {
+  type: 'error';
+  detail: string;
+}
+
+export type SseEvent = AgentOutputEvent | PlanReviewEvent | CompleteEvent | ErrorEvent | StatusEvent | OrchestratorEvent | ProgressEvent;
+
+// ---------------------------------------------------------------------------
 
 @Injectable({ providedIn: 'root' })
 export class ChatService {
-  private readonly apiUrl = `${environment.apiConfig.uri}/chat`;
+  private readonly baseUrl = environment.apiConfig.uri;
+  private readonly scopes = environment.apiConfig.scopes;
 
-  constructor(private http: HttpClient) {}
+  constructor(private msalService: MsalService) {}
 
-  sendMessage(message: string, threadId: string): Observable<ChatResponse> {
-    const body: ChatRequest = { message, thread_id: threadId };
-    return this.http.post<ChatResponse>(this.apiUrl, body);
+  private async getToken(): Promise<string> {
+    const account = this.msalService.instance.getAllAccounts()[0];
+    const result = await this.msalService.instance.acquireTokenSilent({ scopes: this.scopes, account });
+    return result.accessToken;
+  }
+
+  /** POST to `url` and stream SSE events back as an Observable. */
+  private streamPost(url: string, body: unknown): Observable<SseEvent> {
+    return new Observable(subscriber => {
+      let cancelled = false;
+
+      (async () => {
+        try {
+          const token = await this.getToken();
+          const response = await fetch(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Accept': 'text/event-stream',
+              'Authorization': `Bearer ${token}`,
+            },
+            body: JSON.stringify(body),
+          });
+
+          if (!response.ok || !response.body) {
+            subscriber.error(new Error(`HTTP ${response.status}`));
+            return;
+          }
+
+          const reader = response.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done) break;
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                try {
+                  const event = JSON.parse(line.slice(6)) as SseEvent;
+                  subscriber.next(event);
+                } catch { /* skip malformed line */ }
+              }
+            }
+          }
+          subscriber.complete();
+        } catch (err) {
+          if (!cancelled) subscriber.error(err);
+        }
+      })();
+
+      return () => { cancelled = true; };
+    });
+  }
+
+  sendMessageStream(message: string, threadId: string): Observable<SseEvent> {
+    return this.streamPost(`${this.baseUrl}/chat`, { message, thread_id: threadId });
+  }
+
+  reviewPlan(
+    threadId: string,
+    requestId: string,
+    action: 'approve' | 'revise',
+    feedback = '',
+  ): Observable<SseEvent> {
+    return this.streamPost(`${this.baseUrl}/chat/review`, {
+      thread_id: threadId,
+      request_id: requestId,
+      action,
+      feedback,
+    });
   }
 }
