@@ -8,3 +8,5 @@ agent-framework
 agent-framework-azure-ai
 # Pin OTel AI conventions to avoid AttributeError: SpanAttributes.LLM_SYSTEM
 opentelemetry-semantic-conventions-ai==0.4.13
+# Entra ID / JWT validation for the FastAPI backend
+fastapi-azure-auth>=5.0.0

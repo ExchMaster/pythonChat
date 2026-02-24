@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { environment } from '../../environments/environment';
 
 export interface ChatRequest {
   message: string;
@@ -14,7 +15,7 @@ export interface ChatResponse {
 
 @Injectable({ providedIn: 'root' })
 export class ChatService {
-  private readonly apiUrl = '/chat';
+  private readonly apiUrl = `${environment.apiConfig.uri}/chat`;
 
   constructor(private http: HttpClient) {}
 

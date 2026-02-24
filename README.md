@@ -1,6 +1,6 @@
 # pythonChat
 
-> **Demonstration purposes only.** This project is a learning sample showing how to build a local chat app with the Microsoft Agent Framework, Azure OpenAI, and Azure AI Foundry. It is not intended for production use — there is no authentication, no rate limiting, and conversation history is held in memory only.
+> **Demonstration purposes only.** This project is a learning sample showing how to build a local chat app with the Microsoft Agent Framework, Azure OpenAI, and Azure AI Foundry. It is not intended for production use — there is no rate limiting, and conversation history is held in memory only.
 
 A minimal local chat app — FastAPI backend + Angular UI — powered by Azure OpenAI and Azure AI Foundry via the **Microsoft Agent Framework** (`agent-framework 1.0.0rc1`).
 
@@ -247,7 +247,11 @@ async def lifespan(app: FastAPI):
 
 ## Authentication
 
-A single `azure.identity.aio.DefaultAzureCredential` instance is created at module load and shared across all Azure clients:
+This project uses two distinct authentication mechanisms that serve different purposes.
+
+### 1. Azure service authentication — `DefaultAzureCredential`
+
+All calls to Azure services (Azure OpenAI, Azure AI Foundry) are authenticated with a single `azure.identity.aio.DefaultAzureCredential` instance:
 
 ```python
 from azure.identity.aio import DefaultAzureCredential
@@ -255,6 +259,88 @@ _credential = DefaultAzureCredential()
 ```
 
 The `aio` (async) variant is required because `AzureOpenAIChatClient` and `AzureAIAgentClient` make async HTTP calls. `DefaultAzureCredential` picks up your `az login` session automatically — no API keys, no secrets in `.env`.
+
+---
+
+### 2. User authentication — Microsoft Entra ID (MSAL + JWT)
+
+The app uses [Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/) to authenticate users. The Angular frontend uses MSAL PKCE (OAuth 2.0 Authorization Code Flow with PKCE) and the FastAPI backend validates the resulting Bearer JWT on every `/chat` request.
+
+#### App registrations required
+
+Two Entra ID app registrations are needed:
+
+| Registration | Purpose | Platform type |
+|---|---|---|
+| **Backend API** | Exposes the `user_impersonation` scope; validates tokens | — (no platform) |
+| **Frontend SPA** | Acquires tokens using PKCE; delegates to the API scope | Single-page application |
+
+#### Backend API app registration
+
+1. In [Azure Portal](https://portal.azure.com) → **App registrations** → **New registration**
+2. Name it (e.g. `pythonChat-api`), supported account type: **Single tenant**
+3. No redirect URI needed
+4. After creation go to **Expose an API**:
+   - Set **Application ID URI** to `api://<Application (client) ID>`
+   - Add a scope named `user_impersonation`
+5. **Critical — set token version to v2.0:**
+   - Go to **Manifest**
+   - Find the `api` object and set `"requestedAccessTokenVersion": 2`
+   - Save
+
+   > Without this, Entra ID issues v1.0 tokens with issuer `https://sts.windows.net/...`. The `fastapi-azure-auth` library validates against the v2.0 OIDC endpoint (issuer `https://login.microsoftonline.com/{tenant}/v2.0`), causing all requests to return **401 Unauthorized**.
+
+#### Frontend SPA app registration
+
+1. **New registration** → name it (e.g. `pythonChat-spa`), single tenant
+2. Platform: **Single-page application** → Redirect URI: `http://localhost:4200`
+3. Under **API permissions** → **Add a permission** → **My APIs** → select the backend API registration → add `user_impersonation`
+4. Grant admin consent
+
+#### Configuration
+
+**`.env`** (backend — two new variables):
+```dotenv
+AZURE_TENANT_ID=<your-tenant-id>
+AZURE_API_CLIENT_ID=<backend-api-app-client-id>
+```
+
+**`frontend/src/environments/environment.ts`** (frontend):
+```typescript
+export const environment = {
+  production: false,
+  msalConfig: {
+    auth: {
+      clientId: '<spa-app-client-id>',
+      authority: 'https://login.microsoftonline.com/<tenant-id>',
+      redirectUri: 'http://localhost:4200',
+    },
+  },
+  apiConfig: {
+    scopes: ['api://<backend-api-client-id>/user_impersonation'],
+    uri: 'http://localhost:8000',
+  },
+};
+```
+
+#### How it works
+
+```
+Browser
+  │  1. User visits http://localhost:4200
+  │  2. MSAL detects no cached account → redirects to Microsoft login
+  │  3. After login, MSAL stores account + tokens in localStorage
+  │
+  │  4. POST http://localhost:8000/chat
+  │     Authorization: Bearer <access_token>
+  ▼
+FastAPI (fastapi-azure-auth)
+  │  5. Validates JWT signature against Entra ID JWKS
+  │  6. Validates issuer, audience (api://<client-id>), scope
+  │  7. Request proceeds — session keyed to user OID + thread_id
+```
+
+The `MsalInterceptor` in Angular automatically attaches the Bearer token to all requests whose URL prefix matches `http://localhost:8000` (configured in `MSALInterceptorConfigFactory`).
 
 ---
 
@@ -277,13 +363,11 @@ Every HTTP request includes this `thread_id`:
 
 ```typescript
 sendMessage(message: string, threadId: string) {
-  return this.http.post<ChatResponse>('/chat', { message, thread_id: threadId });
+  return this.http.post<ChatResponse>('http://localhost:8000/chat', { message, thread_id: threadId });
 }
 ```
 
-This is what the backend uses to look up or create the `AgentSession`. The result: separate tabs get separate conversation histories, and refreshing the page within the same tab continues the same conversation (until the backend restarts).
-
-The dev server proxies `/chat` and `/health` to `http://localhost:8000` via `proxy.conf.json`, so the Angular app needs no explicit backend URL in code.
+This is what the backend uses to look up or create the `AgentSession`. Sessions are keyed by `oid:thread_id` (the authenticated user's Entra Object ID plus the thread UUID) so one user's session cannot be accessed by another user. The result: separate tabs get separate conversation histories, and refreshing the page within the same tab continues the same conversation (until the backend restarts).
 
 ---
 
@@ -292,18 +376,25 @@ The dev server proxies `/chat` and `/health` to `http://localhost:8000` via `pro
 ```
 pythonChat/
 ├── .env                        # secrets / config (gitignored)
+├── .env.example                # template — copy to .env and fill in values
 ├── requirements.txt
 ├── backend/
-│   └── main.py                 # FastAPI app, all agent logic
+│   └── main.py                 # FastAPI app, all agent logic + JWT auth
 └── frontend/                   # Angular 19 SPA
-    ├── proxy.conf.json          # /chat → localhost:8000
-    └── src/app/
-        ├── chat/
-        │   ├── chat.component.ts
-        │   ├── chat.component.html
-        │   └── chat.component.css
-        └── services/
-            └── chat.service.ts
+    └── src/
+        ├── environments/
+        │   ├── environment.ts       # dev MSAL config (SPA client ID, scopes)
+        │   └── environment.prod.ts  # prod MSAL config placeholder
+        └── app/
+            ├── msal.config.ts       # MSAL factory functions
+            ├── app.config.ts        # Angular providers (MSAL, HttpClient)
+            ├── app.component.ts     # Auth gate (sign-in screen vs chat)
+            ├── chat/
+            │   ├── chat.component.ts
+            │   ├── chat.component.html
+            │   └── chat.component.css
+            └── services/
+                └── chat.service.ts
 ```
 
 ---
@@ -315,12 +406,13 @@ pythonChat/
 - Azure CLI logged in (`az login`)
 - An Azure OpenAI resource with a chat deployment
 - Two Azure AI Foundry agents deployed (web search, code snippets)
+- Two Microsoft Entra ID app registrations (backend API + frontend SPA) — see [Authentication](#authentication)
 
 ---
 
 ## Configuration
 
-Edit `.env` in the project root:
+Copy `.env.example` to `.env` and fill in your values:
 
 ```dotenv
 # Azure OpenAI
@@ -332,9 +424,15 @@ AZURE_OPENAI_API_VERSION=2025-01-01-preview
 AZURE_AI_PROJECT_ENDPOINT=https://<your-resource>.services.ai.azure.com/api/projects/<project>
 AZURE_AI_WEB_AGENT_ID=asst_<bing-grounded-agent-id>
 AZURE_AI_CODE_AGENT_ID=asst_<code-snippet-agent-id>
+
+# Entra ID — backend JWT validation
+AZURE_TENANT_ID=<your-tenant-id>
+AZURE_API_CLIENT_ID=<backend-api-app-client-id>
 ```
 
-No API keys needed — `DefaultAzureCredential` handles auth via your `az login` session.
+Also update `frontend/src/environments/environment.ts` with your SPA app registration values — see the [Authentication](#authentication) section for details.
+
+No API keys needed — `DefaultAzureCredential` handles Azure service auth via your `az login` session.
 
 ---
 

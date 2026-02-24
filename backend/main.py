@@ -2,7 +2,7 @@ import os
 from contextlib import asynccontextmanager
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Security
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
@@ -12,6 +12,7 @@ from azure.identity.aio import DefaultAzureCredential
 from agent_framework import Agent, AgentSession, BaseContextProvider, InMemoryHistoryProvider
 from agent_framework.azure import AzureOpenAIChatClient
 from agent_framework_azure_ai import AzureAIAgentClient
+from fastapi_azure_auth import SingleTenantAzureAuthorizationCodeBearer
 
 # ---------------------------------------------------------------------------
 # Bootstrap
@@ -31,6 +32,20 @@ _openai_client = AzureOpenAIChatClient(
     deployment_name=os.environ["AZURE_OPENAI_CHAT_DEPLOYMENT_NAME"],
     api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
     credential=_credential,
+)
+
+# ---------------------------------------------------------------------------
+# Entra ID / JWT auth scheme
+# ---------------------------------------------------------------------------
+_TENANT_ID = os.environ["AZURE_TENANT_ID"]
+_API_CLIENT_ID = os.environ["AZURE_API_CLIENT_ID"]
+
+azure_scheme = SingleTenantAzureAuthorizationCodeBearer(
+    app_client_id=_API_CLIENT_ID,
+    tenant_id=_TENANT_ID,
+    scopes={
+        f"api://{_API_CLIENT_ID}/user_impersonation": "Access API as user",
+    },
 )
 
 # Singleton Foundry client — wraps your existing Bing-grounded agent
@@ -129,19 +144,29 @@ def _extract_text(result) -> str:
 # ---------------------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Load Entra ID OpenID configuration and signing keys at startup
+    await azure_scheme.openid_config.load_config()
     yield
     await _foundry_client.close()
     await _code_client.close()
     await _credential.close()
 
 
-app = FastAPI(title="PythonChat API", lifespan=lifespan)
+app = FastAPI(
+    title="PythonChat API",
+    lifespan=lifespan,
+    # Disable interactive docs — the API surface should not be publicly browsable
+    docs_url=None,
+    redoc_url=None,
+    openapi_url=None,
+)
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:4200"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["Authorization", "Content-Type"],
+    allow_credentials=True,
 )
 
 
@@ -167,11 +192,18 @@ async def health():
 
 
 @app.post("/chat", response_model=ChatResponse)
-async def chat(body: ChatRequest):
+async def chat(
+    body: ChatRequest,
+    token=Security(azure_scheme, scopes=["user_impersonation"]),
+):
     if not body.message.strip():
         raise HTTPException(status_code=400, detail="message must not be empty")
 
-    session = _get_or_create_session(body.thread_id)
+    # Scope the session to the authenticated user so one user cannot access
+    # another user's conversation history via a guessed thread_id
+    user_oid = token.claims.get("oid", token.sub)
+    session_key = f"{user_oid}:{body.thread_id}"
+    session = _get_or_create_session(session_key)
 
     try:
         result = await _agent.run(body.message, session=session)

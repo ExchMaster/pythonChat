@@ -1,7 +1,10 @@
 <div class="chat-shell">
   <header class="chat-header">
     <span>Python Chat</span>
-    <span class="thread">Session: {{ threadId.slice(0, 8) }}…</span>
+    <div class="header-right">
+      <span class="thread">Hello, {{ displayName }}</span>
+      <button class="signout-btn" (click)="logout()">Sign out</button>
+    </div>
   </header>
 
   <section #messageList class="message-list">
