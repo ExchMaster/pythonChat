@@ -1,29 +1,23 @@
-# pythonChat
+# pythonChat — Magentic Orchestration Demo
 
-> **Demonstration purposes only.** This project is a learning sample showing how to build a local chat app with the Microsoft Agent Framework, Azure OpenAI, and Azure AI Foundry. It is not intended for production use — there is no rate limiting, and conversation history is held in memory only.
+> **Demonstration purposes only.** This project is a learning sample showing how to build a local chat app with the Microsoft Agent Framework's Magentic orchestration, Azure OpenAI, and Azure AI Foundry. It is not intended for production use — there is no rate limiting and conversation state is held in memory only.
 
-A minimal local chat app — FastAPI backend + Angular UI — powered by Azure OpenAI and Azure AI Foundry via the **Microsoft Agent Framework** (`agent-framework 1.0.0rc1`).
+A local chat app — FastAPI backend + Angular UI — powered by the **Microsoft Agent Framework** Magentic orchestrator. A manager agent plans, delegates to specialist agents, and synthesises a final answer. Users approve (or revise) the plan before execution begins.
 
 ---
 
 ## Table of Contents
 
 1. [Architecture overview](#architecture-overview)
-2. [Key classes and patterns](#key-classes-and-patterns)
-   - [AzureOpenAIChatClient](#azureopenaichatclient)
-   - [Agent](#agent)
-   - [AgentSession — per-tab conversation memory](#agentsession--per-tab-conversation-memory)
-   - [InMemoryHistoryProvider](#inmemoryhistoryprovider)
-   - [BaseContextProvider and PruningProvider](#basecontextprovider-and-pruningprovider)
-   - [Tools — wrapping Python functions as agent capabilities](#tools--wrapping-python-functions-as-agent-capabilities)
-   - [AzureAIAgentClient — Foundry agent integration](#azureaiagentclient--foundry-agent-integration)
-3. [Authentication](#authentication)
-4. [Frontend — Angular session pattern](#frontend--angular-session-pattern)
-5. [Project structure](#project-structure)
-6. [Prerequisites](#prerequisites)
-7. [Configuration](#configuration)
-8. [First-time setup](#first-time-setup)
-9. [Starting the app](#starting-the-app)
+2. [How Magentic works](#how-magentic-works)
+3. [Live status visibility](#live-status-visibility)
+4. [SSE event reference](#sse-event-reference)
+5. [Authentication](#authentication)
+6. [Project structure](#project-structure)
+7. [Prerequisites](#prerequisites)
+8. [Configuration](#configuration)
+9. [First-time setup](#first-time-setup)
+10. [Starting the app](#starting-the-app)
 
 ---
 
@@ -31,287 +25,186 @@ A minimal local chat app — FastAPI backend + Angular UI — powered by Azure O
 
 ```
 Browser tab (Angular)
-  │  POST /chat  { message, thread_id }
+  │  POST /chat  { message, thread_id }             ← start a new task
+  │  POST /chat/review  { request_id, action }      ← approve or revise plan
   ▼
 FastAPI  (uvicorn, port 8000)
   │
-  ├─ AgentSession (keyed by thread_id)   ← per-tab conversation state
+  ├─ SessionState (keyed by oid:thread_id)
+  │    ├─ web_agent    (WebResearcher)
+  │    ├─ code_agent   (CodeAssistant)
+  │    └─ manager_agent (MagenticManager) ← wrapped by _InstrumentedManagerAgent
   │
-  └─ Agent (singleton)
-       │  client: AzureOpenAIChatClient  ← Azure OpenAI (GPT)
+  └─ Magentic Workflow (fresh per request)
        │
-       ├─ tool: search_web()
-       │    └─ AzureAIAgentClient → Foundry agent (Bing-grounded)
+       ├─ MagenticOrchestrator
+       │    ├─ StandardMagenticManager  → Azure OpenAI (planning + coordination)
+       │    ├─ WebResearcher            → tool: search_web()
+       │    │    └─ AzureAIAgentClient  → Foundry agent (Bing-grounded)
+       │    └─ CodeAssistant            → tool: get_code_snippet()
+       │         └─ AzureAIAgentClient  → Foundry agent (code generation)
        │
-       ├─ tool: get_code_snippet()
-       │    └─ AzureAIAgentClient → Foundry agent (code generation)
-       │
-       └─ context_providers:
-            ├─ InMemoryHistoryProvider   ← stores turn history
-            └─ PruningProvider           ← caps history at 20 messages
-```
+       └─ ResponseStream → SSE → Angular
 
-All Azure calls are authenticated with a single `DefaultAzureCredential` singleton (no API keys).
+All Azure calls use a single DefaultAzureCredential singleton. No API keys.
+```
 
 ---
 
-## Key classes and patterns
+## How Magentic works
 
-### AzureOpenAIChatClient
+Magentic is a multi-agent orchestration pattern. Each request goes through two loops:
+
+### Outer loop (planning)
+1. `StandardMagenticManager.plan()` makes **two LLM calls** to produce a task ledger:
+   - **Facts call** — gathers known facts about the task
+   - **Plan call** — writes a step-by-step plan referencing the available agents
+2. The plan is emitted as a `PLAN_CREATED` event
+3. With `enable_plan_review=True`, execution pauses and the plan is sent to the user as a `plan_review` SSE event
+4. The user approves (or sends revision feedback via `POST /chat/review`)
+5. If approved, execution enters the inner loop. If revised, the manager replans.
+
+### Inner loop (execution)
+Each round:
+1. `StandardMagenticManager.create_progress_ledger()` — one LLM call to evaluate progress and decide who speaks next (`MagenticProgressLedger`)
+2. The selected agent (`WebResearcher` or `CodeAssistant`) is invoked; it calls its Foundry tool and streams output
+3. The output is broadcast to all participants for context
+4. If stalling is detected after `max_stall_count` rounds, the manager replans
+5. When `is_request_satisfied` is true, `prepare_final_answer()` synthesises the final reply
+
+### Key builder settings
 
 ```python
-from agent_framework.azure import AzureOpenAIChatClient
-
-_openai_client = AzureOpenAIChatClient(
-    endpoint=os.environ["AZURE_OPENAI_ENDPOINT"],
-    deployment_name=os.environ["AZURE_OPENAI_CHAT_DEPLOYMENT_NAME"],
-    api_version=os.getenv("AZURE_OPENAI_API_VERSION", "2025-01-01-preview"),
-    credential=_credential,           # async DefaultAzureCredential
+MagenticBuilder(
+    participants=[web_agent, code_agent],
+    manager_agent=manager_agent,        # wrapped by _InstrumentedManagerAgent
+    enable_plan_review=True,            # pause for human approval after planning
+    max_round_count=20,                 # individual agent turns (safety ceiling)
+    max_stall_count=5,                  # rounds with no progress before replanning
+    max_reset_count=3,                  # full replan cycles before giving up
 )
 ```
 
-`AzureOpenAIChatClient` is the Agent Framework's wrapper around the Azure OpenAI chat completions API. Passing `credential` instead of an API key means the client uses `DefaultAzureCredential` — no secrets in code or config files. This client is **stateless** and created once at module level; all state lives in `AgentSession`.
+### Session vs workflow lifetime
+
+| Object | Created | Lifetime |
+|---|---|---|
+| `SessionState` (agents) | Once per `oid:thread_id` | Survives across turns — gives the manager continuity |
+| Workflow | Fresh per `/chat` request | Discarded after completion or plan abandonment |
+| `_InstrumentedManagerAgent` | Fresh per workflow | Same lifetime as the workflow; resets call counter |
 
 ---
 
-### Agent
+## Live status visibility
 
-```python
-from agent_framework import Agent
+The planning phase involves multiple silent LLM calls. To give users real-time feedback, `_InstrumentedManagerAgent` wraps the manager's underlying agent. Each call to `run()` pushes a labeled status update into an `asyncio.Queue` before the LLM call fires.
 
-_agent = Agent(
-    client=_openai_client,
-    instructions="You are a helpful assistant. ...",
-    tools=[search_web, get_code_snippet],
-    context_providers=[
-        InMemoryHistoryProvider(HISTORY_SOURCE_ID),
-        PruningProvider(HISTORY_SOURCE_ID, MAX_HISTORY_MESSAGES),
-    ],
-)
-```
+The SSE stream loop uses `asyncio.wait(..., timeout=0.05)` to poll the queue every 50 ms, so status messages reach the client during the otherwise-invisible planning gap.
 
-`Agent` is the central orchestrator. It is **stateless by design** — it holds the system prompt, tools, and context provider configuration, but never stores conversation turns itself. All mutable state (message history, context) belongs to an `AgentSession`. This means the singleton `Agent` can safely serve many concurrent browser tabs.
+| Manager method | LLM call # | Status shown |
+|---|---|---|
+| `plan()` | 1 | 🔍 Gathering facts about your request… |
+| `plan()` | 2 | 📋 Creating a step-by-step plan… |
+| `replan()` | 3 | 🔄 Updating facts based on feedback… |
+| `replan()` | 4 | 📋 Revising the plan… |
+| `create_progress_ledger()` / others | 5+ | ⚙️ Evaluating progress… |
 
-Invoking the agent:
-
-```python
-result = await _agent.run(user_message, session=session)
-```
-
-`agent.run()` feeds the session's accumulated history plus the new user message into the LLM, resolves any tool calls, appends the assistant reply to the session, and returns the result.
+The `status_queue` is stored in `PendingReview` so the same instrumented agent continues emitting status updates through the post-approval continuation run.
 
 ---
 
-### AgentSession — per-tab conversation memory
+## SSE event reference
 
-```python
-from agent_framework import AgentSession
+All events are `data: <JSON>\n\n` lines on the SSE stream.
 
-_sessions: dict[str, AgentSession] = {}
+| `type` | When emitted | Key fields |
+|---|---|---|
+| `status` | Planning phase (instrumented calls), round start, agent invocation | `text` |
+| `orchestrator` | Plan created or replanned | `event` (`plan_created`\|`replanned`), `text` (plan markdown) |
+| `progress` | After each inner-loop progress ledger | `next_speaker`, `instruction`, `is_satisfied`, `is_in_loop`, `is_progressing`, `stall_reason` |
+| `agent_output` | Agent streaming tokens | `executor_id`, `text`, `new_speaker` (bool — true on first chunk) |
+| `plan_review` | Plan ready for human approval | `request_id`, `plan` (markdown), `current_progress` |
+| `complete` | Workflow finished | `reply` (final markdown answer) |
+| `error` | Unhandled exception | `detail` |
 
-def _get_or_create_session(thread_id: str) -> AgentSession:
-    if thread_id not in _sessions:
-        _sessions[thread_id] = _agent.create_session()
-    return _sessions[thread_id]
+### Plan review flow
+
+```
+SSE: plan_review { request_id, plan }
+  → Angular shows plan review panel
+  → User clicks Approve:
+      POST /chat/review { request_id, action: "approve" }
+      → new SSE stream with continuation events → complete
+  → User clicks Revise:
+      POST /chat/review { request_id, action: "revise", feedback: "…" }
+      → SSE: orchestrator/replanned → SSE: plan_review (revised plan) → …
 ```
 
-`AgentSession` is a **mutable container** that holds everything specific to one conversation: message history, context provider state, and any other per-turn data. `_agent.create_session()` is synchronous and returns a fresh session bound to that `Agent` instance.
-
-The `thread_id` is a UUID generated in the browser's `sessionStorage` (one per tab). The backend stores sessions in a plain dict keyed by `thread_id`. Each `POST /chat` call looks up or creates the session, then passes it to `agent.run()`.
+### Foundry tool calls — fresh-per-invocation pattern
 
 ```python
-session = _get_or_create_session(body.thread_id)
-result  = await _agent.run(body.message, session=session)
-```
-
-Because each browser tab generates its own UUID on first load and persists it in `sessionStorage`, conversations are **fully isolated** between tabs — and survive page refreshes within the same tab.
-
----
-
-### InMemoryHistoryProvider
-
-```python
-from agent_framework import InMemoryHistoryProvider
-
-InMemoryHistoryProvider(HISTORY_SOURCE_ID)
-```
-
-`InMemoryHistoryProvider` is a built-in context provider that automatically saves and restores the conversation's message list in the session's in-memory state dictionary under the key `HISTORY_SOURCE_ID`. On each `agent.run()` call it injects the stored messages into the LLM context so the model sees the full conversation history.
-
-The `HISTORY_SOURCE_ID` string (`"memory"`) is a shared key that ties `InMemoryHistoryProvider` to `PruningProvider` — both must reference the same source ID to operate on the same message list.
-
----
-
-### BaseContextProvider and PruningProvider
-
-`BaseContextProvider` is the Agent Framework's hook system for injecting logic before and after every agent turn. The framework calls lifecycle methods (`before_run`, `after_run`, etc.) on each registered provider in order.
-
-`PruningProvider` is a custom subclass that caps the in-memory message history at a configurable limit:
-
-```python
-from agent_framework import BaseContextProvider, AgentSession
-
-class PruningProvider(BaseContextProvider):
-    def __init__(self, source_id: str, max_messages: int):
-        super().__init__(source_id)
-        self._max = max_messages
-
-    async def after_run(self, *, agent, session: AgentSession, context, state: dict):
-        messages = state.get("messages", [])
-        if len(messages) > self._max:
-            state["messages"] = messages[-self._max:]
-```
-
-After every turn, `after_run` receives the session's `state` dict (the same dict `InMemoryHistoryProvider` wrote into) and slices it to keep only the most recent `MAX_HISTORY_MESSAGES` (20). This prevents the prompt from growing unboundedly over a long conversation.
-
----
-
-### Tools — wrapping Python functions as agent capabilities
-
-Any `async` Python function can be registered as an agent tool. The Agent Framework uses the function's name, docstring, and `Annotated` parameter metadata to generate the JSON schema that is sent to the LLM as a tool definition.
-
-```python
-from typing import Annotated
-
-async def search_web(
-    query: Annotated[str, "A search query to look up current information on the web."]
-) -> str:
-    """Search the web for current information using the Bing-grounded Foundry agent."""
-    result = await _foundry_agent.run(query)
+# ✅ Correct — fresh agent per call; each gets its own isolated Foundry thread
+async def search_web(query: str) -> str:
+    result = await _foundry_client.as_agent().run(query)
     return _extract_text(result)
 
-async def get_code_snippet(
-    task: Annotated[str, "A description of the coding task or the code example you need."]
-) -> str:
-    """Generate a code snippet or implementation example using the code-snippet Foundry agent."""
-    result = await _code_agent.run(task)
-    return _extract_text(result)
-```
-
-Tools are passed directly to `Agent(tools=[...])`. When the LLM decides to call a tool, the framework invokes the function, captures the return value, appends it to the conversation as a tool-result message, then re-invokes the LLM — all transparently within a single `agent.run()` call.
-
-The `_extract_text()` helper normalises the return from `agent.run()` since the framework returns a result object with either a `.content` or `.text` attribute depending on the version:
-
-```python
-def _extract_text(result) -> str:
-    if hasattr(result, "content"):
-        return result.content
-    if hasattr(result, "text"):
-        return result.text
-    return str(result)
-```
-
----
-
-### AzureAIAgentClient — Foundry agent integration
-
-`AzureAIAgentClient` (from the `agent-framework-azure-ai` package) wraps an already-deployed Azure AI Foundry agent. The pattern is identical for each Foundry agent — instantiate the client, call `.as_agent()` to get a runnable `Agent`-compatible object, then call `.run()` inside the tool function.
-
-```python
-from agent_framework_azure_ai import AzureAIAgentClient
-
-# Web search agent (Bing-grounded)
-_foundry_client = AzureAIAgentClient(
-    project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
-    agent_id=os.environ["AZURE_AI_WEB_AGENT_ID"],
-    credential=_credential,
-)
-_foundry_agent = _foundry_client.as_agent()
-
-# Code snippet agent
-_code_client = AzureAIAgentClient(
-    project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
-    agent_id=os.environ["AZURE_AI_CODE_AGENT_ID"],
-    credential=_credential,
-)
-_code_agent = _code_client.as_agent()
-```
-
-Key points:
-
-- **`agent_id`** is the ID of the Foundry agent already deployed in Azure AI Studio (e.g. `asst_xxx`). No Foundry agent is created at startup — only a client wrapper is instantiated.
-- **`as_agent()`** (not `create_agent()`) — in `agent-framework-azure-ai 1.0.0rc1` this is the method that returns the runnable agent proxy.
-- Both clients share the same `project_endpoint` and the same `_credential` singleton.
-- Both clients are **closed in the FastAPI lifespan** to release connections cleanly:
-
-```python
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    yield
-    await _foundry_client.close()
-    await _code_client.close()
-    await _credential.close()
+# ❌ Wrong — singleton agent reuses one thread; duplicate messages accumulate
+_foundry_agent = _foundry_client.as_agent()   # don't do this
 ```
 
 ---
 
 ## Authentication
 
-This project uses two distinct authentication mechanisms that serve different purposes.
+Two distinct mechanisms protect different surfaces.
 
-### 1. Azure service authentication — `DefaultAzureCredential`
+### 1. Azure service auth — `DefaultAzureCredential`
 
-All calls to Azure services (Azure OpenAI, Azure AI Foundry) are authenticated with a single `azure.identity.aio.DefaultAzureCredential` instance:
+All calls to Azure OpenAI and Azure AI Foundry use a single async `DefaultAzureCredential`. No API keys; picks up your `az login` session automatically.
 
-```python
-from azure.identity.aio import DefaultAzureCredential
-_credential = DefaultAzureCredential()
-```
+### 2. User auth — Microsoft Entra ID (MSAL + JWT)
 
-The `aio` (async) variant is required because `AzureOpenAIChatClient` and `AzureAIAgentClient` make async HTTP calls. `DefaultAzureCredential` picks up your `az login` session automatically — no API keys, no secrets in `.env`.
+Angular uses MSAL PKCE (Authorization Code + PKCE) to sign users in. Every request to FastAPI carries a Bearer JWT. FastAPI validates it with `fastapi-azure-auth`.
 
----
-
-### 2. User authentication — Microsoft Entra ID (MSAL + JWT)
-
-The app uses [Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity/) to authenticate users. The Angular frontend uses MSAL PKCE (OAuth 2.0 Authorization Code Flow with PKCE) and the FastAPI backend validates the resulting Bearer JWT on every `/chat` request.
+Sessions are keyed by `oid:thread_id` — the user's Entra Object ID plus a per-tab UUID — so one user's conversation is never accessible by another user.
 
 #### App registrations required
 
-Two Entra ID app registrations are needed:
-
 | Registration | Purpose | Platform type |
 |---|---|---|
-| **Backend API** | Exposes the `user_impersonation` scope; validates tokens | — (no platform) |
-| **Frontend SPA** | Acquires tokens using PKCE; delegates to the API scope | Single-page application |
+| **Backend API** | Exposes `user_impersonation` scope; validates tokens | — (no platform) |
+| **Frontend SPA** | Acquires tokens via PKCE; delegates to API scope | Single-page application |
 
-#### Backend API app registration
+#### Backend API registration
 
-1. In [Azure Portal](https://portal.azure.com) → **App registrations** → **New registration**
-2. Name it (e.g. `pythonChat-api`), supported account type: **Single tenant**
-3. No redirect URI needed
-4. After creation go to **Expose an API**:
-   - Set **Application ID URI** to `api://<Application (client) ID>`
-   - Add a scope named `user_impersonation`
-5. **Critical — set token version to v2.0:**
-   - Go to **Manifest**
-   - Find the `api` object and set `"requestedAccessTokenVersion": 2`
-   - Save
+1. **App registrations → New registration** — single tenant, no redirect URI
+2. **Expose an API → Application ID URI**: `api://<Application (client) ID>`
+3. Add scope `user_impersonation`
+4. **Manifest** — set `"requestedAccessTokenVersion": 2` inside the `api` object
 
-   > Without this, Entra ID issues v1.0 tokens with issuer `https://sts.windows.net/...`. The `fastapi-azure-auth` library validates against the v2.0 OIDC endpoint (issuer `https://login.microsoftonline.com/{tenant}/v2.0`), causing all requests to return **401 Unauthorized**.
+   > **Critical.** Without v2, Entra issues v1.0 tokens (issuer `https://sts.windows.net/…`). `fastapi-azure-auth` validates against the v2.0 OIDC endpoint, causing 401 on every request.
 
-#### Frontend SPA app registration
+#### Frontend SPA registration
 
-1. **New registration** → name it (e.g. `pythonChat-spa`), single tenant
-2. Platform: **Single-page application** → Redirect URI: `http://localhost:4200`
-3. Under **API permissions** → **Add a permission** → **My APIs** → select the backend API registration → add `user_impersonation`
-4. Grant admin consent
+1. **New registration** — single tenant, platform: **Single-page application**, redirect URI: `http://localhost:4200`
+2. **API permissions → My APIs** — add `user_impersonation` from the backend registration
+3. Grant admin consent
 
-#### Configuration
+#### Configuration values
 
-**`.env`** (backend — two new variables):
+**`.env`** (backend):
 ```dotenv
 AZURE_TENANT_ID=<your-tenant-id>
-AZURE_API_CLIENT_ID=<backend-api-app-client-id>
+AZURE_API_CLIENT_ID=<backend-api-client-id>
 ```
 
-**`frontend/src/environments/environment.ts`** (frontend):
+**`frontend/src/environments/environment.ts`**:
 ```typescript
 export const environment = {
   production: false,
   msalConfig: {
     auth: {
-      clientId: '<spa-app-client-id>',
+      clientId: '<spa-client-id>',
       authority: 'https://login.microsoftonline.com/<tenant-id>',
       redirectUri: 'http://localhost:4200',
     },
@@ -323,78 +216,32 @@ export const environment = {
 };
 ```
 
-#### How it works
-
-```
-Browser
-  │  1. User visits http://localhost:4200
-  │  2. MSAL detects no cached account → redirects to Microsoft login
-  │  3. After login, MSAL stores account + tokens in localStorage
-  │
-  │  4. POST http://localhost:8000/chat
-  │     Authorization: Bearer <access_token>
-  ▼
-FastAPI (fastapi-azure-auth)
-  │  5. Validates JWT signature against Entra ID JWKS
-  │  6. Validates issuer, audience (api://<client-id>), scope
-  │  7. Request proceeds — session keyed to user OID + thread_id
-```
-
-The `MsalInterceptor` in Angular automatically attaches the Bearer token to all requests whose URL prefix matches `http://localhost:8000` (configured in `MSALInterceptorConfigFactory`).
-
----
-
-## Frontend — Angular session pattern
-
-The Angular `ChatComponent` generates a UUID once per browser tab and stores it in `sessionStorage`:
-
-```typescript
-ngOnInit(): void {
-  let id = sessionStorage.getItem('chat_thread_id');
-  if (!id) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem('chat_thread_id', id);
-  }
-  this.threadId = id;
-}
-```
-
-Every HTTP request includes this `thread_id`:
-
-```typescript
-sendMessage(message: string, threadId: string) {
-  return this.http.post<ChatResponse>('http://localhost:8000/chat', { message, thread_id: threadId });
-}
-```
-
-This is what the backend uses to look up or create the `AgentSession`. Sessions are keyed by `oid:thread_id` (the authenticated user's Entra Object ID plus the thread UUID) so one user's session cannot be accessed by another user. The result: separate tabs get separate conversation histories, and refreshing the page within the same tab continues the same conversation (until the backend restarts).
-
 ---
 
 ## Project structure
 
 ```
 pythonChat/
-├── .env                        # secrets / config (gitignored)
-├── .env.example                # template — copy to .env and fill in values
+├── .env                          # secrets / config (gitignored)
+├── .env.example                  # template — copy to .env and fill in values
 ├── requirements.txt
 ├── backend/
-│   └── main.py                 # FastAPI app, all agent logic + JWT auth
-└── frontend/                   # Angular 19 SPA
+│   └── main.py                   # FastAPI app — all Magentic orchestration logic
+└── frontend/                     # Angular 19 standalone SPA
     └── src/
         ├── environments/
-        │   ├── environment.ts       # dev MSAL config (SPA client ID, scopes)
-        │   └── environment.prod.ts  # prod MSAL config placeholder
+        │   ├── environment.ts         # dev MSAL + API config
+        │   └── environment.prod.ts    # prod placeholders
         └── app/
-            ├── msal.config.ts       # MSAL factory functions
-            ├── app.config.ts        # Angular providers (MSAL, HttpClient)
-            ├── app.component.ts     # Auth gate (sign-in screen vs chat)
+            ├── msal.config.ts         # MSAL factory functions
+            ├── app.config.ts          # Angular providers (MSAL, HttpClient, Markdown)
+            ├── app.component.ts       # Auth gate (sign-in screen vs chat)
             ├── chat/
-            │   ├── chat.component.ts
+            │   ├── chat.component.ts  # SSE handling, plan review HITL, state
             │   ├── chat.component.html
             │   └── chat.component.css
             └── services/
-                └── chat.service.ts
+                └── chat.service.ts    # SSE stream + review API calls
 ```
 
 ---
@@ -402,11 +249,11 @@ pythonChat/
 ## Prerequisites
 
 - Python 3.10+
-- Node.js + Angular CLI (`npm install -g @angular/cli`)
+- Node.js 18+ and Angular CLI (`npm install -g @angular/cli`)
 - Azure CLI logged in (`az login`)
-- An Azure OpenAI resource with a chat deployment
-- Two Azure AI Foundry agents deployed (web search, code snippets)
-- Two Microsoft Entra ID app registrations (backend API + frontend SPA) — see [Authentication](#authentication)
+- An Azure OpenAI resource with a GPT-4o (or equivalent) chat deployment
+- Two Azure AI Foundry agents already deployed (web search / Bing-grounded, code generation)
+- Two Microsoft Entra ID app registrations — see [Authentication](#authentication)
 
 ---
 
@@ -417,35 +264,37 @@ Copy `.env.example` to `.env` and fill in your values:
 ```dotenv
 # Azure OpenAI
 AZURE_OPENAI_ENDPOINT=https://<your-resource>.openai.azure.com/
-AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=<your-deployment-name>
+AZURE_OPENAI_CHAT_DEPLOYMENT_NAME=gpt-4o
 AZURE_OPENAI_API_VERSION=2025-01-01-preview
 
-# Azure AI Foundry (both agents share the same project endpoint)
-AZURE_AI_PROJECT_ENDPOINT=https://<your-resource>.services.ai.azure.com/api/projects/<project>
+# Azure AI Foundry
+AZURE_AI_PROJECT_ENDPOINT=https://<resource>.services.ai.azure.com/api/projects/<project>
 AZURE_AI_WEB_AGENT_ID=asst_<bing-grounded-agent-id>
 AZURE_AI_CODE_AGENT_ID=asst_<code-snippet-agent-id>
 
 # Entra ID — backend JWT validation
 AZURE_TENANT_ID=<your-tenant-id>
-AZURE_API_CLIENT_ID=<backend-api-app-client-id>
+AZURE_API_CLIENT_ID=<backend-api-client-id>
+
+# Optional
+LOG_LEVEL=DEBUG          # WARNING by default; DEBUG shows per-round agent activity
+CORS_ORIGINS=http://localhost:4200   # comma-separated for multiple origins
 ```
 
-Also update `frontend/src/environments/environment.ts` with your SPA app registration values — see the [Authentication](#authentication) section for details.
-
-No API keys needed — `DefaultAzureCredential` handles Azure service auth via your `az login` session.
+Also update `frontend/src/environments/environment.ts` — see [Authentication](#authentication).
 
 ---
 
 ## First-time setup
 
 ```powershell
-# Python dependencies (--pre required for agent-framework 1.0.0rc1)
+# Python — --pre required while agent-framework is in preview
 cd path/to/pythonChat
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt --pre
 
-# Angular dependencies
+# Angular
 cd frontend
 npm install
 cd ..
@@ -464,20 +313,14 @@ cd path/to/pythonChat
 cd backend
 uvicorn main:app --reload
 ```
-Backend runs at `http://localhost:8000`. Verify with:
-```powershell
-curl http://localhost:8000/health
-# {"status":"ok"}
-```
+Backend at `http://localhost:8000`. Check: `curl http://localhost:8000/health`
 
 **Terminal 2 — Frontend**
 ```powershell
 cd path/to/pythonChat/frontend
 ng serve
 ```
-Frontend runs at `http://localhost:4200`.
-
-Open `http://localhost:4200` in a browser and start chatting.
+Frontend at `http://localhost:4200`.
 
 ---
 
@@ -485,3 +328,6 @@ Open `http://localhost:4200` in a browser and start chatting.
 
 - Conversation history resets when the backend restarts (in-memory only).
 - The `opentelemetry-semantic-conventions-ai` package is pinned to `0.4.13` — version `0.4.14` removed `SpanAttributes.LLM_SYSTEM` which the agent framework depends on at import time.
+- `_InstrumentedManagerAgent` intercepts calls by position (call #1 = facts, #2 = plan, etc.). If a future agent-framework version changes the call order inside `plan()` or `replan()`, the labels may need updating.
+
+

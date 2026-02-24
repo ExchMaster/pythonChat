@@ -7,21 +7,25 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Annotated, Any, AsyncGenerator, cast
 
+# Load .env early so LOG_LEVEL (and all other vars) are available immediately.
+from dotenv import load_dotenv
+load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
+
+_LOG_LEVEL = os.getenv("LOG_LEVEL", "WARNING").upper()
 logging.basicConfig(
-    level=logging.DEBUG,
+    level=getattr(logging, _LOG_LEVEL, logging.WARNING),
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger("magentic")
 
-from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Security
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from azure.identity.aio import DefaultAzureCredential
-from agent_framework import Agent, AgentResponseUpdate, WorkflowEvent
+from agent_framework import Agent, AgentResponseUpdate, Message, WorkflowEvent
 from agent_framework.azure import AzureOpenAIChatClient
 from agent_framework.orchestrations import (
     MagenticBuilder,
@@ -36,7 +40,6 @@ from fastapi_azure_auth import SingleTenantAzureAuthorizationCodeBearer
 # ---------------------------------------------------------------------------
 # Bootstrap
 # ---------------------------------------------------------------------------
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 # Singleton async credential — reused for every Azure service call
 _credential = DefaultAzureCredential()
@@ -464,7 +467,6 @@ async def _run_workflow_stream(
 
                 # ── Final synthesised output ────────────────────────────────
                 elif event.type == "output":
-                    from agent_framework import Message
                     messages = cast(list[Message], event.data)
                     reply = messages[-1].text if messages else ""
                     elapsed = time.perf_counter() - t_start
@@ -515,9 +517,14 @@ app = FastAPI(
     openapi_url=None,
 )
 
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv("CORS_ORIGINS", "http://localhost:4200").split(",")
+    if o.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:4200"],
+    allow_origins=_CORS_ORIGINS,
     allow_methods=["GET", "POST"],
     allow_headers=["Authorization", "Content-Type", "Accept"],
     allow_credentials=True,
