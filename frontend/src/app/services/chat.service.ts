@@ -139,4 +139,26 @@ export class ChatService {
       feedback,
     });
   }
+
+  async callFunctionAppViaApi(): Promise<{
+    status: number;
+    body: string;
+    requested_scope: string;
+    token_aud: string;
+    token_preview: string;
+  }> {
+    const token = await this.getToken();
+    const response = await fetch(`${this.baseUrl}/call-function-app`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      throw Object.assign(new Error(`HTTP ${response.status}`), { data });
+    }
+    return data;
+  }
 }

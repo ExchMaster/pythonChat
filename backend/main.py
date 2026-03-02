@@ -1,9 +1,12 @@
 import asyncio
+import base64
 import json
 import logging
 import os
 import time
 from contextlib import asynccontextmanager
+
+import httpx
 from dataclasses import dataclass, field
 from typing import Annotated, Any, AsyncGenerator, cast
 
@@ -635,6 +638,16 @@ _CORS_ORIGINS = [
     for o in os.getenv("CORS_ORIGINS", "http://localhost:4200").split(",")
     if o.strip()
 ]
+
+# Function App config — used by the /call-function-app proxy route
+_FUNC_APP_URL = os.environ["FUNCTION_APP_URL"]
+# .default is REQUIRED for DefaultAzureCredential (client-credentials / app identity flow).
+# user_impersonation is a *delegated* scope and cannot be used in app-to-app flows.
+_FUNC_APP_SCOPE = os.getenv(
+    "FUNCTION_APP_SCOPE",
+    "api://22d966d1-9f2b-4c4a-bb4d-2f480179f80f/.default",
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_CORS_ORIGINS,
@@ -665,6 +678,93 @@ class ReviewRequest(BaseModel):
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+def _decode_jwt_aud(token: str) -> str:
+    """Extract the `aud` claim from a JWT without verifying the signature."""
+    try:
+        parts = token.split(".")
+        if len(parts) < 2:
+            return "<malformed JWT>"
+        payload_bytes = base64.urlsafe_b64decode(parts[1] + "==")
+        payload = json.loads(payload_bytes)
+        aud = payload.get("aud", "<not present>")
+        return str(aud)
+    except Exception as exc:
+        return f"<decode error: {exc}>"
+
+
+@app.post("/call-function-app")
+async def call_function_app_via_api(
+    token=Security(azure_scheme, scopes=["user_impersonation"]),
+):
+    """Proxy: call the Azure Function App using DefaultAzureCredential (app identity).
+    Returns the raw response for auth debugging (status, body, token info).
+    """
+    scope = _FUNC_APP_SCOPE
+    func_url = _FUNC_APP_URL
+
+    # ── Step 1: acquire a token via the API's own identity ───────────
+    log.warning("[FuncAppCall] Requesting scope : %s", scope)
+    try:
+        az_token = await _credential.get_token(scope)
+    except Exception as exc:
+        log.warning("[FuncAppCall] Token acquisition FAILED: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Token acquisition failed: {exc}")
+
+    bearer = az_token.token
+    aud = _decode_jwt_aud(bearer)
+    log.warning(
+        "[FuncAppCall] Token acquired.\n"
+        "  Requested scope : %s\n"
+        "  Token aud       : %s\n"
+        "  Bearer token    : %s",
+        scope, aud, bearer,
+    )
+
+    # ── Step 2: POST to the Function App ─────────────────────────────
+    log.warning("[FuncAppCall] POST -> %s", func_url)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(
+                func_url,
+                headers={
+                    "Authorization": f"Bearer {bearer}",
+                    "Content-Type": "application/json",
+                },
+            )
+    except httpx.RequestError as exc:
+        log.warning("[FuncAppCall] Network error: %s", exc)
+        raise HTTPException(status_code=502, detail=f"Network error calling Function App: {exc}")
+
+    # ── Step 3: log every detail of the response ──────────────────────
+    resp_body = response.text
+    log.warning(
+        "[FuncAppCall] Response status  : %d\n"
+        "  Response headers: %s\n"
+        "  Response body   : %s",
+        response.status_code,
+        dict(response.headers),
+        resp_body,
+    )
+
+    # On 401 the WWW-Authenticate header reveals the CORRECT expected audience
+    if response.status_code == 401:
+        www_auth = response.headers.get("WWW-Authenticate", "<not present>")
+        log.warning(
+            "[FuncAppCall] 401 Unauthorized.\n"
+            "  WWW-Authenticate: %s\n"
+            "  ^^^ Look for resource_id=\"...\" — that is the correct scope to use.",
+            www_auth,
+        )
+
+    return {
+        "status": response.status_code,
+        "body": resp_body,
+        "requested_scope": scope,
+        "token_aud": aud,
+        "token_preview": bearer[:40] + "..." if len(bearer) > 40 else bearer,
+    }
 
 
 @app.post("/chat")

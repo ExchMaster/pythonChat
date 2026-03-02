@@ -3,6 +3,12 @@
     <span>Python Chat</span>
     <div class="header-right">
       <span class="thread">Hello, {{ displayName }}</span>
+      <button class="func-btn" (click)="callFunctionApp()" [disabled]="isCalling">
+        {{ isCalling ? 'Calling…' : 'Call Function App' }}
+      </button>
+      <button class="func-btn" (click)="callFunctionAppViaApi()" [disabled]="isCallingViaApi">
+        {{ isCallingViaApi ? 'Calling via API…' : 'Initiate API Call to Function App' }}
+      </button>
       <button class="signout-btn" (click)="logout()">Sign out</button>
     </div>
   </header>

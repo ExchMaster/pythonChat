@@ -5,6 +5,7 @@ import { Subscription } from 'rxjs';
 import { MsalService } from '@azure/msal-angular';
 import { MarkdownModule } from 'ngx-markdown';
 import { ChatService, SseEvent, OrchestratorEvent, ProgressEvent } from '../services/chat.service';
+import { environment } from '../../environments/environment';
 
 export interface Message {
   role: 'user' | 'assistant';
@@ -47,6 +48,9 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
   reviewFeedback = '';
   showReviseInput = false;
 
+  isCalling = false;
+  isCallingViaApi = false;
+
   private streamSub?: Subscription;
 
   constructor(
@@ -83,6 +87,57 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
 
   logout(): void {
     this.msalService.logoutRedirect();
+  }
+
+  async callFunctionApp(): Promise<void> {
+    if (this.isCalling) return;
+    this.isCalling = true;
+    try {
+      const account = this.msalService.instance.getAllAccounts()[0];
+      const result = await this.msalService.instance.acquireTokenSilent({
+        scopes: environment.functionAppScopes,
+        account,
+      });
+      const response = await fetch(environment.functionAppUrl, {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${result.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      const text = await response.text();
+      console.log(`[CallFunctionApp] Status: ${response.status}`, text);
+    } catch (err) {
+      console.error('[CallFunctionApp] Error:', err);
+    } finally {
+      this.isCalling = false;
+      this.cdr.detectChanges();
+    }
+  }
+
+  async callFunctionAppViaApi(): Promise<void> {
+    if (this.isCallingViaApi) return;
+    this.isCallingViaApi = true;
+    this.cdr.detectChanges();
+    try {
+      const result = await this.chatService.callFunctionAppViaApi();
+      console.log(
+        '[InitiateAPICall] Success!',
+        '\n  Function App HTTP status :', result.status,
+        '\n  Requested scope          :', result.requested_scope,
+        '\n  Token aud (granted)      :', result.token_aud,
+        '\n  Token preview            :', result.token_preview,
+        '\n  Function App body        :', result.body,
+      );
+    } catch (err: any) {
+      console.error('[InitiateAPICall] Error:', err);
+      if (err?.data) {
+        console.error('[InitiateAPICall] Error detail from backend:', err.data);
+      }
+    } finally {
+      this.isCallingViaApi = false;
+      this.cdr.detectChanges();
+    }
   }
 
   // ---------------------------------------------------------------------------

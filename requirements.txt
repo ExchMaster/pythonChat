@@ -12,3 +12,5 @@ opentelemetry-semantic-conventions-ai==0.4.13
 fastapi-azure-auth>=5.0.0
 # SEC EDGAR ownership data for FOCI risk assessment
 edgartools
+# Async HTTP client used by /call-function-app backend proxy route
+httpx>=0.27.0

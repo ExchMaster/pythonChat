@@ -19,4 +19,9 @@ export const environment = {
     scopes: ['api://22992fcc-58fa-4692-a137-b5538878c90d/user_impersonation'],
     uri: 'http://localhost:8000',
   },
+
+  // Delegated scope for calling the Function App directly from the SPA
+  functionAppScopes: ['api://22d966d1-9f2b-4c4a-bb4d-2f480179f80f/Function.Call'],
+
+  functionAppUrl: 'https://func-readinessacclerator-eqcfcqa7hybyejah.northcentralus-01.azurewebsites.net/',
 };

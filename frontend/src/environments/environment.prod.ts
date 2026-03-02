@@ -16,4 +16,6 @@ export const environment = {
     scopes: ['api://<API_CLIENT_ID>/user_impersonation'],
     uri: 'https://<your-production-api-domain>',
   },
+
+  functionAppUrl: 'https://func-readinessacclerator-eqcfcqa7hybyejah.northcentralus-01.azurewebsites.net/',
 };
