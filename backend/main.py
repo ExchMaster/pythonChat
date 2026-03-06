@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 
 import httpx
 from dataclasses import dataclass, field
-from typing import Annotated, Any, AsyncGenerator, cast
+from typing import Annotated, Any, AsyncGenerator, Literal, cast
 
 # Load .env early so LOG_LEVEL (and all other vars) are available immediately.
 from dotenv import load_dotenv
@@ -75,14 +75,19 @@ azure_scheme = SingleTenantAzureAuthorizationCodeBearer(
 # causing the same query to accumulate repeatedly across Magentic rounds.
 # Instead, call .as_agent() fresh inside each tool function so every invocation
 # gets its own isolated Foundry thread.
-_foundry_client = AzureAIAgentClient(
+_web_client = AzureAIAgentClient(
     project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
     agent_id=os.environ["AZURE_AI_WEB_AGENT_ID"],
     credential=_credential,
 )
-_code_client = AzureAIAgentClient(
+_diagram_client = AzureAIAgentClient(
     project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
-    agent_id=os.environ["AZURE_AI_CODE_AGENT_ID"],
+    agent_id=os.environ["AZURE_AI_DIAGRAM_AGENT_ID"],
+    credential=_credential,
+)
+_foci_client = AzureAIAgentClient(
+    project_endpoint=os.environ["AZURE_AI_PROJECT_ENDPOINT"],
+    agent_id=os.environ["AZURE_AI_FOCI_AGENT_ID"],
     credential=_credential,
 )
 
@@ -95,18 +100,42 @@ set_identity(os.getenv("EDGAR_IDENTITY", "pythonChat research@example.com"))
 # Tool functions (wrap Foundry agents)
 # ---------------------------------------------------------------------------
 async def search_web(
-    query: Annotated[str, "A search query to look up current information on the web."]
+    query: Annotated[str, "A general web search query for broad coverage. Casts a wider net with lower trust threshold."]
 ) -> str:
-    """Search the web for current information using the Bing-grounded Foundry agent."""
-    result = await _foundry_client.as_agent().run(query)
-    return _extract_text(result)
+    """Search the web broadly for current information, general context, and company background. Uses Bing-grounded Foundry agent with wider coverage but lower trust threshold than search_foci."""
+    try:
+        log.warning("[search_web] Calling Foundry web agent with query: %s", query)
+        result = await _web_client.as_agent().run(query)
+        log.warning("[search_web] Foundry result type: %s, value: %s", type(result), result)
+        extracted = _extract_text(result)
+        log.warning("[search_web] Extracted text: %s", extracted)
+        return extracted
+    except Exception as exc:
+        log.error("[search_web] Exception occurred: %s", exc, exc_info=True)
+        return f"Error calling web search tool: {exc}"
+
+
+async def search_foci(
+    query: Annotated[str, "A FOCI-specific search query prioritizing authoritative, high-trust regulatory sources."]
+) -> str:
+    """Search for FOCI-related information from authoritative, high-trust sources. Narrower scope than search_web but higher value for regulatory guidance, official documentation, and verified FOCI information."""
+    try:
+        log.warning("[search_foci] Calling Foundry FOCI agent with query: %s", query)
+        result = await _foci_client.as_agent().run(query)
+        log.warning("[search_foci] Foundry result type: %s, value: %s", type(result), result)
+        extracted = _extract_text(result)
+        log.warning("[search_foci] Extracted text: %s", extracted)
+        return extracted
+    except Exception as exc:
+        log.error("[search_foci] Exception occurred: %s", exc, exc_info=True)
+        return f"Error calling foci search tool: {exc}"
 
 
 async def get_code_snippet(
-    task: Annotated[str, "A description of the coding task or the code example you need."]
+    task: Annotated[str, "A request for a diagram, visualization, or code example to generate."]
 ) -> str:
-    """Generate a code snippet or implementation example using the code-snippet Foundry agent."""
-    result = await _code_client.as_agent().run(task)
+    """Generate visuals or code examples using the diagram Foundry agent (code_interpreter)."""
+    result = await _diagram_client.as_agent().run(task)
     return _extract_text(result)
 
 
@@ -116,9 +145,9 @@ async def lookup_company_ownership(
         "The company name or stock ticker symbol to look up in SEC EDGAR for ownership filings.",
     ]
 ) -> str:
-    """Look up a company's SEC EDGAR filings to surface major shareholders (SC 13D/SC 13G)
-    and board composition (DEF 14A proxy). Returns structured ownership data directly
-    relevant to FOCI (Foreign Ownership, Control, or Influence) risk assessment."""
+    """Query SEC EDGAR primary filings to surface major shareholders (SC 13D/SC 13G)
+    and board composition (DEF 14A proxy). Returns authoritative ownership data
+    for FOCI (Foreign Ownership, Control, or Influence) risk assessment."""
 
     def _sync_lookup() -> str:
         try:
@@ -195,6 +224,14 @@ def _extract_text(result) -> str:
     return str(result)
 
 
+def _extract_reply_text(result: Any) -> str:
+    if isinstance(result, list) and result:
+        last = result[-1]
+        if hasattr(last, "text"):
+            return last.text
+    return _extract_text(result)
+
+
 class _InstrumentedManagerAgent:
     """Wraps the Magentic manager's LLM agent to emit live status updates
     during planning phases.  The wrapper is transparent — all attributes are
@@ -250,7 +287,9 @@ class SessionState:
     web_agent: Agent
     code_agent: Agent
     edgar_agent: Agent
+    foci_agent: Agent
     manager_agent: Agent
+    simple_agent: Agent
     # Running log of the conversation for multi-turn context
     conversation_log: list[dict] = field(default_factory=list)
 
@@ -278,28 +317,42 @@ def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
             web_agent=Agent(
                 name="WebResearcher",
                 description=(
+                    "General web research specialist. Use for current events, "
+                    "company background, news, and broad contextual information. "
+                    "Wider net, broader coverage, lower trust threshold."
+                ),
+                instructions=(
+                    "You are a Web Researcher. Find current information and broad context "
+                    "using the search_web tool. Cast a wide net to gather general background, "
+                    "recent news, and contextual details. Summarise findings clearly."
+                ),
+                client=_openai_client,
+                tools=[search_web],
+            ),
+            simple_agent=Agent(
+                name="SimpleAI",
+                description=(
                     "Specialist in research and information gathering. "
                     "Use for questions about current events, live data, facts, or "
                     "anything that may have changed recently."
                 ),
                 instructions=(
-                    "You are a Web Researcher. Find accurate, current information "
-                    "using the search_web tool. Summarise findings clearly."
+                    "You are SimpleAI. Provide clear, conversational answers and "
+                    "use the search_foci tool first, then search_web if needed."
                 ),
                 client=_openai_client,
-                tools=[search_web],
+                tools=[search_foci, search_web],
             ),
             code_agent=Agent(
-                name="CodeAssistant",
+                name="DiagramAssistant",
                 description=(
-                    "Specialist in writing, explaining, and demonstrating code. "
-                    "Use for any request involving code examples, implementation "
-                    "guidance, or technical how-to questions."
+                    "Specialist in creating visuals and executable examples. "
+                    "Use for diagramming, data exploration, and code examples."
                 ),
                 instructions=(
-                    "You are a Code Assistant. Produce clear, working code examples "
-                    "and explanations using the get_code_snippet tool. Always include "
-                    "brief commentary explaining what the code does."
+                    "You are a Diagram Assistant. Use the get_code_snippet tool "
+                    "to create diagrams or visual outputs (via code_interpreter) "
+                    "and include brief commentary explaining what you generated."
                 ),
                 client=_openai_client,
                 tools=[get_code_snippet],
@@ -323,6 +376,23 @@ def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
                 client=_openai_client,
                 tools=[lookup_company_ownership],
             ),
+            foci_agent=Agent(
+                name="FociResearcher",
+                description=(
+                    "FOCI-specific authoritative source specialist. Use for FOCI regulations, "
+                    "official guidance, verified compliance standards, and authoritative "
+                    "regulatory information. Narrower scope, higher value, higher trust."
+                ),
+                instructions=(
+                    "You are a FOCI Research Specialist. Use the search_foci tool to find "
+                    "authoritative, high-trust information about FOCI regulations, NISPOM guidance, "
+                    "compliance standards, and official government or regulatory sources. "
+                    "Prioritize verified, authoritative sources over general web content. "
+                    "Summarise findings with emphasis on regulatory accuracy."
+                ),
+                client=_openai_client,
+                tools=[search_foci],
+            ),
             manager_agent=Agent(
                 name="MagenticManager",
                 description="FOCI Risk Assessment Coordinator.",
@@ -339,8 +409,13 @@ def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
                     "6. **Mitigation recommendation** — if risk > Low, recommend appropriate NISPOM "
                     "instrument: Board Resolution, Security Control Agreement (SCA), Special Security "
                     "Agreement (SSA), Proxy Agreement, or Voting Trust Agreement\n\n"
-                    "Use OwnershipResearcher for SEC EDGAR ownership and proxy filings. "
-                    "Use WebResearcher for current news, corporate structure, and foreign government connections. "
+                    "**Agent Selection Strategy:**\n"
+                    "- Use OwnershipResearcher for authoritative SEC EDGAR ownership and proxy filings.\n"
+                    "- **For comprehensive coverage, use BOTH FociResearcher AND WebResearcher together:**\n"
+                    "  - FociResearcher provides high-value authoritative sources (FOCI regulations, NISPOM guidance, official standards)\n"
+                    "  - WebResearcher provides broader context (current news, company background, general information)\n"
+                    "  - **On conflicts:** FociResearcher takes precedence (authoritative sources trump general web)\n"
+                    "- Use DiagramAssistant when a diagram, visualization, or computed example would improve clarity.\n\n"
                     "Synthesize all findings into a clear, structured markdown report."
                 ),
                 client=_openai_client,
@@ -364,7 +439,7 @@ def _build_workflow(
         else session.manager_agent
     )
     return MagenticBuilder(
-        participants=[session.web_agent, session.code_agent, session.edgar_agent],
+        participants=[session.web_agent, session.code_agent, session.edgar_agent, session.foci_agent],
         manager_agent=manager,
         enable_plan_review=True,
         max_round_count=20,   # rounds = individual agent turns; 20 gives ample room for multi-step tasks
@@ -620,8 +695,9 @@ async def _run_workflow_stream(
 async def lifespan(app: FastAPI):
     await azure_scheme.openid_config.load_config()
     yield
-    await _foundry_client.close()
-    await _code_client.close()
+    await _web_client.close()
+    await _diagram_client.close()
+    await _foci_client.close()
     await _credential.close()
 
 
@@ -663,6 +739,7 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     thread_id: str
+    mode: Literal["magentic", "simple"] = "magentic"
 
 
 class ReviewRequest(BaseModel):
@@ -699,13 +776,12 @@ async def call_function_app_via_api(
     token=Security(azure_scheme, scopes=["user_impersonation"]),
 ):
     """Proxy: call the Azure Function App using DefaultAzureCredential (app identity).
-    Returns the raw response for auth debugging (status, body, token info).
+    Logs the API-acquired JWT used for the downstream Function App call.
     """
     scope = _FUNC_APP_SCOPE
     func_url = _FUNC_APP_URL
 
     # ── Step 1: acquire a token via the API's own identity ───────────
-    log.warning("[FuncAppCall] Requesting scope : %s", scope)
     try:
         az_token = await _credential.get_token(scope)
     except Exception as exc:
@@ -714,16 +790,9 @@ async def call_function_app_via_api(
 
     bearer = az_token.token
     aud = _decode_jwt_aud(bearer)
-    log.warning(
-        "[FuncAppCall] Token acquired.\n"
-        "  Requested scope : %s\n"
-        "  Token aud       : %s\n"
-        "  Bearer token    : %s",
-        scope, aud, bearer,
-    )
+    log.warning("[FuncAppCall] API->Function JWT: %s", bearer)
 
     # ── Step 2: POST to the Function App ─────────────────────────────
-    log.warning("[FuncAppCall] POST -> %s", func_url)
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             response = await client.post(
@@ -737,26 +806,8 @@ async def call_function_app_via_api(
         log.warning("[FuncAppCall] Network error: %s", exc)
         raise HTTPException(status_code=502, detail=f"Network error calling Function App: {exc}")
 
-    # ── Step 3: log every detail of the response ──────────────────────
+    # ── Step 3: return response details to caller for troubleshooting ─
     resp_body = response.text
-    log.warning(
-        "[FuncAppCall] Response status  : %d\n"
-        "  Response headers: %s\n"
-        "  Response body   : %s",
-        response.status_code,
-        dict(response.headers),
-        resp_body,
-    )
-
-    # On 401 the WWW-Authenticate header reveals the CORRECT expected audience
-    if response.status_code == 401:
-        www_auth = response.headers.get("WWW-Authenticate", "<not present>")
-        log.warning(
-            "[FuncAppCall] 401 Unauthorized.\n"
-            "  WWW-Authenticate: %s\n"
-            "  ^^^ Look for resource_id=\"...\" — that is the correct scope to use.",
-            www_auth,
-        )
 
     return {
         "status": response.status_code,
@@ -776,11 +827,51 @@ async def chat(
     if not body.message.strip():
         raise HTTPException(status_code=400, detail="message must not be empty")
 
+    log.warning("[chat] Received mode: %s (type: %s)", body.mode, type(body.mode))
+
     user_oid = token.claims.get("oid", token.sub)
     session = _get_or_create_session(user_oid, body.thread_id)
     session.conversation_log.append({"role": "user", "text": body.message})
 
     task = _build_task(body.message, session.conversation_log[:-1])
+
+    if body.mode == "simple":
+        async def simple_stream():
+            reply_holder: dict[str, str | None] = {"reply": None}
+            try:
+                log.warning("[simple_stream] Starting SimpleAI run with task: %s", task[:100])
+                yield _sse({"type": "status", "text": "SimpleAI is thinking..."})
+                result = await session.simple_agent.run(task)
+                log.warning("[simple_stream] SimpleAI agent returned: %s (type: %s)", result, type(result))
+                reply = _extract_reply_text(result)
+                log.warning("[simple_stream] Extracted reply: %s", reply)
+                reply_holder["reply"] = reply
+                yield _sse({
+                    "type": "agent_output",
+                    "executor_id": "SimpleAI",
+                    "text": "",
+                    "new_speaker": True,
+                })
+                if reply:
+                    yield _sse({
+                        "type": "agent_output",
+                        "executor_id": "SimpleAI",
+                        "text": reply,
+                        "new_speaker": False,
+                    })
+                yield _sse({"type": "complete", "reply": reply})
+            except Exception as exc:
+                log.error("[simple_stream] Exception: %s", exc, exc_info=True)
+                yield _sse({"type": "error", "detail": str(exc)})
+            finally:
+                if reply_holder["reply"] is not None:
+                    session.conversation_log.append({
+                        "role": "assistant",
+                        "text": reply_holder["reply"],
+                    })
+
+        return StreamingResponse(simple_stream(), media_type="text/event-stream")
+
     status_queue: asyncio.Queue[dict] = asyncio.Queue()
     workflow = _build_workflow(session, status_queue)
 

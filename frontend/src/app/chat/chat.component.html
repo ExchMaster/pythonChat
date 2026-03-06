@@ -1,14 +1,21 @@
 <div class="chat-shell">
   <header class="chat-header">
-    <span>Python Chat</span>
+    <span>FOCI Chat</span>
     <div class="header-right">
       <span class="thread">Hello, {{ displayName }}</span>
-      <button class="func-btn" (click)="callFunctionApp()" [disabled]="isCalling">
-        {{ isCalling ? 'Calling…' : 'Call Function App' }}
-      </button>
-      <button class="func-btn" (click)="callFunctionAppViaApi()" [disabled]="isCallingViaApi">
-        {{ isCallingViaApi ? 'Calling via API…' : 'Initiate API Call to Function App' }}
-      </button>
+      <div class="mode-toggle">
+        <span class="mode-label" [class.active]="chatMode === 'simple'">Conversation</span>
+        <label class="switch">
+          <input
+            type="checkbox"
+            [checked]="chatMode === 'magentic'"
+            (change)="toggleMode()"
+            aria-label="Toggle between Conversation and Orchestration modes"
+          />
+          <span class="slider"></span>
+        </label>
+        <span class="mode-label" [class.active]="chatMode === 'magentic'">Orchestration</span>
+      </div>
       <button class="signout-btn" (click)="logout()">Sign out</button>
     </div>
   </header>

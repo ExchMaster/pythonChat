@@ -32,7 +32,7 @@ FastAPI  (uvicorn, port 8000)
   │
   ├─ SessionState (keyed by oid:thread_id)
   │    ├─ web_agent    (WebResearcher)
-  │    ├─ code_agent   (CodeAssistant)
+  │    ├─ code_agent   (DiagramAssistant)
   │    ├─ edgar_agent  (OwnershipResearcher)
   │    └─ manager_agent (MagenticManager / FOCI Coordinator) ← _InstrumentedManagerAgent
   │
@@ -40,10 +40,10 @@ FastAPI  (uvicorn, port 8000)
        │
        ├─ MagenticOrchestrator
        │    ├─ StandardMagenticManager  → Azure OpenAI (FOCI planning + coordination)
-       │    ├─ WebResearcher            → tool: search_web()
-       │    │    └─ AzureAIAgentClient  → Foundry agent (Bing-grounded)
-       │    ├─ CodeAssistant            → tool: get_code_snippet()
-       │    │    └─ AzureAIAgentClient  → Foundry agent (code generation)
+      │    ├─ WebResearcher            → tool: search_foci(), search_web()
+      │    │    └─ AzureAIAgentClient  → Foundry agents (authoritative + Bing-grounded)
+      │    ├─ DiagramAssistant         → tool: get_code_snippet()
+      │    │    └─ AzureAIAgentClient  → Foundry agent (code_interpreter)
        │    └─ OwnershipResearcher      → tool: lookup_company_ownership()
        │         └─ edgartools          → SEC EDGAR (SC 13D/G, DEF 14A)
        │
@@ -70,7 +70,7 @@ Magentic is a multi-agent orchestration pattern. Each request goes through two l
 ### Inner loop (execution)
 Each round:
 1. `StandardMagenticManager.create_progress_ledger()` — one LLM call to evaluate progress and decide who speaks next (`MagenticProgressLedger`)
-2. The selected agent (`WebResearcher`, `CodeAssistant`, or `OwnershipResearcher`) is invoked; it calls its tool and streams output
+2. The selected agent (`WebResearcher`, `DiagramAssistant`, or `OwnershipResearcher`) is invoked; it calls its tool and streams output
 3. The output is broadcast to all participants for context
 4. If stalling is detected after `max_stall_count` rounds, the manager replans
 5. When `is_request_satisfied` is true, `prepare_final_answer()` synthesises the final reply
@@ -273,7 +273,8 @@ AZURE_OPENAI_API_VERSION=2025-01-01-preview
 # Azure AI Foundry
 AZURE_AI_PROJECT_ENDPOINT=https://<resource>.services.ai.azure.com/api/projects/<project>
 AZURE_AI_WEB_AGENT_ID=asst_<bing-grounded-agent-id>
-AZURE_AI_CODE_AGENT_ID=asst_<code-snippet-agent-id>
+AZURE_AI_DIAGRAM_AGENT_ID=asst_<diagram-agent-id>
+AZURE_AI_FOCI_AGENT_ID=asst_<authoritative-search-agent-id>
 
 # Entra ID — backend JWT validation
 AZURE_TENANT_ID=<your-tenant-id>

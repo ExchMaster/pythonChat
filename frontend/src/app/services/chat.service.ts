@@ -122,8 +122,16 @@ export class ChatService {
     });
   }
 
-  sendMessageStream(message: string, threadId: string): Observable<SseEvent> {
-    return this.streamPost(`${this.baseUrl}/chat`, { message, thread_id: threadId });
+  sendMessageStream(
+    message: string,
+    threadId: string,
+    mode: 'magentic' | 'simple',
+  ): Observable<SseEvent> {
+    return this.streamPost(`${this.baseUrl}/chat`, {
+      message,
+      thread_id: threadId,
+      mode,
+    });
   }
 
   reviewPlan(

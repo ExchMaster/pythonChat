@@ -41,6 +41,8 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
   nextSpeaker = '';         // from progress ledger — who acts next
   instruction = '';         // from progress ledger — what they must do
 
+  chatMode: 'magentic' | 'simple' = 'simple';
+
   // Plan review gate
   isAwaitingReview = false;
   pendingPlanText = '';
@@ -87,6 +89,11 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
 
   logout(): void {
     this.msalService.logoutRedirect();
+  }
+
+  toggleMode(): void {
+    this.chatMode = this.chatMode === 'simple' ? 'magentic' : 'simple';
+    console.log('[toggleMode] New mode:', this.chatMode);
   }
 
   async callFunctionApp(): Promise<void> {
@@ -147,6 +154,8 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
     const text = this.inputText.trim();
     if (!text || this.loading || this.isAwaitingReview) return;
 
+    console.log('[send] Sending message with mode:', this.chatMode);
+
     this.messages.push({ role: 'user', text });
     this.inputText = '';
     this.loading = true;
@@ -154,7 +163,9 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
     this.streamingBlocks = [];
     this.focusInput();
 
-    this.streamSub = this.chatService.sendMessageStream(text, this.threadId).subscribe({
+    this.streamSub = this.chatService
+      .sendMessageStream(text, this.threadId, this.chatMode)
+      .subscribe({
       next: event => this.handleSseEvent(event),
       error: err => this.handleStreamError(err),
       complete: () => { this.loading = false; this.cdr.detectChanges(); },
