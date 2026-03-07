@@ -1,0 +1,19 @@
+<div class="agent-section">
+  <div class="agent-header" (click)="toggleExpanded()">
+    <div class="chevron" [class.expanded]="isExpanded"></div>
+    <h2 class="agent-name">{{ getDisplayLabel() }}</h2>
+    <span class="event-badge" *ngIf="getTotalEventCount() > 0">
+      {{ getTotalEventCount() }}
+    </span>
+  </div>
+
+  <div class="agent-content" [class.expanded]="isExpanded">
+    <div class="sub-agents-container">
+      <app-sub-agent-section
+        *ngFor="let subAgent of agentData.subAgents; trackBy: trackBySubAgent"
+        [subAgentConfig]="subAgent.config"
+        [queries]="subAgent.queries"
+      ></app-sub-agent-section>
+    </div>
+  </div>
+</div>

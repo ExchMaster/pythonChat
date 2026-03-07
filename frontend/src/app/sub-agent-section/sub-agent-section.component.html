@@ -1,0 +1,21 @@
+<div class="sub-agent-section">
+  <div class="sub-agent-header" (click)="toggleExpanded()">
+    <div class="chevron" [class.expanded]="isExpanded"></div>
+    <h3 class="sub-agent-name">{{ getDisplayLabel() }}</h3>
+    <span class="query-badge" *ngIf="queries.length > 0">
+      {{ queries.length }}
+    </span>
+  </div>
+
+  <div class="sub-agent-content" [class.expanded]="isExpanded">
+    <div class="queries-container" *ngIf="sortedQueries.length > 0">
+      <app-query-response-item
+        *ngFor="let queryItem of sortedQueries; trackBy: trackByQuery"
+        [queryItem]="queryItem"
+      ></app-query-response-item>
+    </div>
+    <div class="no-queries" *ngIf="sortedQueries.length === 0">
+      No queries yet
+    </div>
+  </div>
+</div>

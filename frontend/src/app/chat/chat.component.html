@@ -1,4 +1,5 @@
-<div class="chat-shell">
+<div class="layout-shell" [class.dashboard-hidden]="!showDashboard" [style.--dashboard-width.px]="dashboardWidth">
+  <div class="chat-shell">
   <header class="chat-header">
     <span>FOCI Chat</span>
     <div class="header-right">
@@ -16,6 +17,9 @@
         </label>
         <span class="mode-label" [class.active]="chatMode === 'magentic'">Orchestration</span>
       </div>
+      <button class="dashboard-toggle" (click)="toggleDashboard()">
+        {{ showDashboard ? 'Hide Activity' : 'Show Activity' }}
+      </button>
       <button class="signout-btn" (click)="logout()">Sign out</button>
     </div>
   </header>
@@ -93,4 +97,17 @@
       Send
     </button>
   </footer>
+  </div>
+
+  <div
+    *ngIf="showDashboard"
+    class="resize-handle"
+    (mousedown)="startDashboardResize($event)"
+    aria-label="Resize activity feed"
+    title="Drag to resize activity feed"
+  ></div>
+
+  <aside class="dashboard-shell" *ngIf="showDashboard">
+    <app-fanout-dashboard [events]="dashboardEvents" [mode]="chatMode"></app-fanout-dashboard>
+  </aside>
 </div>

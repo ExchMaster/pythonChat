@@ -11,6 +11,12 @@ export interface StatusEvent {
   text: string;
 }
 
+export interface AgentInvokedEvent {
+  type: 'agent_invoked';
+  agent: string;
+  timestamp: number;
+}
+
 export interface OrchestratorEvent {
   type: 'orchestrator';
   event: 'plan_created' | 'replanned';
@@ -34,6 +40,29 @@ export interface AgentOutputEvent {
   new_speaker: boolean;
 }
 
+export interface ToolInvokedEvent {
+  type: 'tool_invoked';
+  tool: string;
+  query: string;
+  timestamp: number;
+}
+
+export interface ToolCompletedEvent {
+  type: 'tool_completed';
+  tool: string;
+  query: string;
+  summary: string;
+  timestamp: number;
+}
+
+export interface ToolFailedEvent {
+  type: 'tool_failed';
+  tool: string;
+  query: string;
+  error: string;
+  timestamp: number;
+}
+
 export interface PlanReviewEvent {
   type: 'plan_review';
   request_id: string;
@@ -51,7 +80,18 @@ export interface ErrorEvent {
   detail: string;
 }
 
-export type SseEvent = AgentOutputEvent | PlanReviewEvent | CompleteEvent | ErrorEvent | StatusEvent | OrchestratorEvent | ProgressEvent;
+export type SseEvent =
+  AgentOutputEvent |
+  PlanReviewEvent |
+  CompleteEvent |
+  ErrorEvent |
+  StatusEvent |
+  OrchestratorEvent |
+  ProgressEvent |
+  AgentInvokedEvent |
+  ToolInvokedEvent |
+  ToolCompletedEvent |
+  ToolFailedEvent;
 
 // ---------------------------------------------------------------------------
 

@@ -5,6 +5,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 
 import httpx
 from dataclasses import dataclass, field
@@ -28,7 +29,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from azure.identity.aio import DefaultAzureCredential
-from agent_framework import Agent, AgentResponseUpdate, Message, WorkflowEvent
+from azure.cosmos.aio import CosmosClient
+from agent_framework import Agent, AgentResponseUpdate, AgentSession, Message, WorkflowEvent
 from agent_framework.azure import AzureOpenAIChatClient
 from agent_framework.orchestrations import (
     MagenticBuilder,
@@ -95,6 +97,22 @@ _foci_client = AzureAIAgentClient(
 # Format: "Org Name contact@example.com"
 set_identity(os.getenv("EDGAR_IDENTITY", "pythonChat research@example.com"))
 
+# Cosmos DB client — singleton for persistent report storage
+_cosmos_client: CosmosClient | None = None
+_cosmos_container = None
+
+if os.getenv("COSMOS_ENDPOINT"):
+    _cosmos_client = CosmosClient(
+        url=os.environ["COSMOS_ENDPOINT"],
+        credential=_credential,
+    )
+    _COSMOS_DATABASE_NAME = os.environ["COSMOS_DATABASE_NAME"]
+    _COSMOS_CONTAINER_NAME = os.environ["COSMOS_CONTAINER_NAME"]
+    _cosmos_container = _cosmos_client.get_database_client(_COSMOS_DATABASE_NAME).get_container_client(_COSMOS_CONTAINER_NAME)
+    log.info("[cosmos] Cosmos DB client initialized: %s/%s", _COSMOS_DATABASE_NAME, _COSMOS_CONTAINER_NAME)
+else:
+    log.warning("[cosmos] COSMOS_ENDPOINT not set; report storage disabled")
+
 
 # ---------------------------------------------------------------------------
 # Tool functions (wrap Foundry agents)
@@ -103,15 +121,36 @@ async def search_web(
     query: Annotated[str, "A general web search query for broad coverage. Casts a wider net with lower trust threshold."]
 ) -> str:
     """Search the web broadly for current information, general context, and company background. Uses Bing-grounded Foundry agent with wider coverage but lower trust threshold than search_foci."""
+    _emit_event({
+        "type": "tool_invoked",
+        "tool": "search_web",
+        "query": query,
+        "timestamp": time.time(),
+    })
+    agent_session = AgentSession()
     try:
         log.warning("[search_web] Calling Foundry web agent with query: %s", query)
-        result = await _web_client.as_agent().run(query)
+        result = await _web_client.as_agent().run(query, session=agent_session)
         log.warning("[search_web] Foundry result type: %s, value: %s", type(result), result)
         extracted = _extract_text(result)
         log.warning("[search_web] Extracted text: %s", extracted)
+        _emit_event({
+            "type": "tool_completed",
+            "tool": "search_web",
+            "query": query,
+            "summary": _summarize_text(extracted),
+            "timestamp": time.time(),
+        })
         return extracted
     except Exception as exc:
         log.error("[search_web] Exception occurred: %s", exc, exc_info=True)
+        _emit_event({
+            "type": "tool_failed",
+            "tool": "search_web",
+            "query": query,
+            "error": str(exc),
+            "timestamp": time.time(),
+        })
         return f"Error calling web search tool: {exc}"
 
 
@@ -119,15 +158,36 @@ async def search_foci(
     query: Annotated[str, "A FOCI-specific search query prioritizing authoritative, high-trust regulatory sources."]
 ) -> str:
     """Search for FOCI-related information from authoritative, high-trust sources. Narrower scope than search_web but higher value for regulatory guidance, official documentation, and verified FOCI information."""
+    _emit_event({
+        "type": "tool_invoked",
+        "tool": "search_foci",
+        "query": query,
+        "timestamp": time.time(),
+    })
+    agent_session = AgentSession()
     try:
         log.warning("[search_foci] Calling Foundry FOCI agent with query: %s", query)
-        result = await _foci_client.as_agent().run(query)
+        result = await _foci_client.as_agent().run(query, session=agent_session)
         log.warning("[search_foci] Foundry result type: %s, value: %s", type(result), result)
         extracted = _extract_text(result)
         log.warning("[search_foci] Extracted text: %s", extracted)
+        _emit_event({
+            "type": "tool_completed",
+            "tool": "search_foci",
+            "query": query,
+            "summary": _summarize_text(extracted),
+            "timestamp": time.time(),
+        })
         return extracted
     except Exception as exc:
         log.error("[search_foci] Exception occurred: %s", exc, exc_info=True)
+        _emit_event({
+            "type": "tool_failed",
+            "tool": "search_foci",
+            "query": query,
+            "error": str(exc),
+            "timestamp": time.time(),
+        })
         return f"Error calling foci search tool: {exc}"
 
 
@@ -135,8 +195,23 @@ async def get_code_snippet(
     task: Annotated[str, "A request for a diagram, visualization, or code example to generate."]
 ) -> str:
     """Generate visuals or code examples using the diagram Foundry agent (code_interpreter)."""
-    result = await _diagram_client.as_agent().run(task)
-    return _extract_text(result)
+    _emit_event({
+        "type": "tool_invoked",
+        "tool": "get_code_snippet",
+        "query": task,
+        "timestamp": time.time(),
+    })
+    agent_session = AgentSession()
+    result = await _diagram_client.as_agent().run(task, session=agent_session)
+    extracted = _extract_text(result)
+    _emit_event({
+        "type": "tool_completed",
+        "tool": "get_code_snippet",
+        "query": task,
+        "summary": _summarize_text(extracted),
+        "timestamp": time.time(),
+    })
+    return extracted
 
 
 async def lookup_company_ownership(
@@ -148,6 +223,12 @@ async def lookup_company_ownership(
     """Query SEC EDGAR primary filings to surface major shareholders (SC 13D/SC 13G)
     and board composition (DEF 14A proxy). Returns authoritative ownership data
     for FOCI (Foreign Ownership, Control, or Influence) risk assessment."""
+    _emit_event({
+        "type": "tool_invoked",
+        "tool": "lookup_company_ownership",
+        "query": company_name_or_ticker,
+        "timestamp": time.time(),
+    })
 
     def _sync_lookup() -> str:
         try:
@@ -213,7 +294,15 @@ async def lookup_company_ownership(
         )
 
     # edgartools is synchronous; run in thread pool to avoid blocking the event loop
-    return await asyncio.to_thread(_sync_lookup)
+    result = await asyncio.to_thread(_sync_lookup)
+    _emit_event({
+        "type": "tool_completed",
+        "tool": "lookup_company_ownership",
+        "query": company_name_or_ticker,
+        "summary": _summarize_text(result),
+        "timestamp": time.time(),
+    })
+    return result
 
 
 def _extract_text(result) -> str:
@@ -230,6 +319,113 @@ def _extract_reply_text(result: Any) -> str:
         if hasattr(last, "text"):
             return last.text
     return _extract_text(result)
+
+
+def _get_report_date(timestamp: float) -> str:
+    """Convert Unix timestamp to YYYY-MM partition key format."""
+    from datetime import datetime
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m")
+
+
+async def _generate_report_title(query: str, final_report: str) -> str:
+    """Generate a short title for the report using LLM.
+    
+    Args:
+        query: The user's original query
+        final_report: The complete report text
+        
+    Returns:
+        A short title (5-8 words) for the report
+    """
+    try:
+        report_preview = final_report[:1000] if len(final_report) > 1000 else final_report
+        
+        # Create a minimal agent for title generation
+        title_agent = Agent(
+            model="gpt-4o",
+            instructions="""You generate titles for FOCI assessment reports following this exact format: "FOCI Assessment - <Company Name>"
+
+Examples:
+- Query: "Please generate a FOCI assessment for Microsoft" → Title: "FOCI Assessment - Microsoft"
+- Query: "FOCI assessment for Lockheed Martin Corporation" → Title: "FOCI Assessment - Lockheed Martin Corporation"
+- Query: "Generate a FOCI report for Boeing" → Title: "FOCI Assessment - Boeing"
+
+Respond with ONLY the title text in this format. Do not include quotes, prefixes, or explanations.""",
+            client=_openai_client,
+        )
+        
+        prompt = f"""Generate a short, descriptive title (5-8 words) for this FOCI assessment report.
+
+User Query: {query}
+
+Report Preview:
+{report_preview}
+
+Provide only the title, nothing else."""
+
+        # Run the agent
+        response = await title_agent.run(prompt)
+        title = _extract_text(response).strip()
+        
+        # Remove quotes if LLM wrapped the title
+        if title.startswith('"') and title.endswith('"'):
+            title = title[1:-1]
+        if title.startswith("'") and title.endswith("'"):
+            title = title[1:-1]
+            
+        log.info("[cosmos] Generated title: %s", title)
+        return title
+    except Exception as exc:
+        log.error("[cosmos] Failed to generate report title: %s", exc, exc_info=True)
+        # Enhanced fallback to extract company name from query
+        fallback_title = query[:50] + ('...' if len(query) > 50 else '')
+        if "foci assessment" in query.lower():
+            # Try to extract company name
+            parts = query.lower().replace("generate a foci assessment for", "").replace("please generate a foci assessment for", "").strip()
+            if parts:
+                fallback_title = f"FOCI Assessment - {parts.title()[:40]}"
+        log.info("[cosmos] Using fallback title: %s", fallback_title)
+        return fallback_title
+
+
+async def _store_report(
+    user_oid: str,
+    user_name: str,
+    thread_id: str,
+    timestamp: float,
+    query: str,
+    mode: str,
+    agent_used: str,
+    final_report: str,
+    report_title: str,
+) -> None:
+    """Store a completed report in Cosmos DB. Non-blocking on failure."""
+    if _cosmos_container is None:
+        log.debug("[cosmos] Storage disabled; skipping report storage")
+        return
+
+    report_id = f"{thread_id}_{int(timestamp)}"
+    report_date = _get_report_date(timestamp)
+    
+    document = {
+        "id": report_id,
+        "report_date": report_date,
+        "created_by_oid": user_oid,
+        "created_by_name": user_name,
+        "thread_id": thread_id,
+        "timestamp": timestamp,
+        "query": query,
+        "mode": mode,
+        "report_title": report_title,
+        "final_report": final_report,
+        "agent_used": agent_used,
+    }
+
+    try:
+        await _cosmos_container.upsert_item(document)
+        log.info("[cosmos] Stored report: id=%s, user=%s, query=%s", report_id, user_name, query[:50])
+    except Exception as exc:
+        log.error("[cosmos] Failed to store report: %s", exc, exc_info=True)
 
 
 class _InstrumentedManagerAgent:
@@ -290,6 +486,8 @@ class SessionState:
     foci_agent: Agent
     manager_agent: Agent
     simple_agent: Agent
+    # Live event queue
+    event_queue: "asyncio.Queue[dict] | None" = None
     # Running log of the conversation for multi-turn context
     conversation_log: list[dict] = field(default_factory=list)
 
@@ -301,6 +499,11 @@ class PendingReview:
     pending_event: WorkflowEvent
     session_key: str
     status_queue: "asyncio.Queue[dict] | None" = None
+    user_oid: str = ""
+    user_name: str = ""
+    thread_id: str = ""
+    query: str = ""
+    mode: str = ""
 
 
 # Keyed by "{user_oid}:{thread_id}"
@@ -308,6 +511,8 @@ _sessions: dict[str, SessionState] = {}
 
 # Keyed by request_id (from WorkflowEvent.request_id)
 _pending_reviews: dict[str, PendingReview] = {}
+
+_current_session_key: ContextVar[str | None] = ContextVar("current_session_key", default=None)
 
 
 def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
@@ -338,10 +543,10 @@ def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
                 ),
                 instructions=(
                     "You are SimpleAI. Provide clear, conversational answers and "
-                    "use the search_foci tool first, then search_web if needed."
+                    "use the search_web tool to gather current information."
                 ),
                 client=_openai_client,
-                tools=[search_foci, search_web],
+                tools=[search_web],
             ),
             code_agent=Agent(
                 name="DiagramAssistant",
@@ -411,10 +616,12 @@ def _get_or_create_session(user_oid: str, thread_id: str) -> SessionState:
                     "Agreement (SSA), Proxy Agreement, or Voting Trust Agreement\n\n"
                     "**Agent Selection Strategy:**\n"
                     "- Use OwnershipResearcher for authoritative SEC EDGAR ownership and proxy filings.\n"
-                    "- **For comprehensive coverage, use BOTH FociResearcher AND WebResearcher together:**\n"
+                    "- **For comprehensive coverage, call FociResearcher AND WebResearcher CONCURRENTLY (at the same time):**\n"
+                    "  - You can invoke multiple agents simultaneously when they provide complementary information\n"
                     "  - FociResearcher provides high-value authoritative sources (FOCI regulations, NISPOM guidance, official standards)\n"
                     "  - WebResearcher provides broader context (current news, company background, general information)\n"
                     "  - **On conflicts:** FociResearcher takes precedence (authoritative sources trump general web)\n"
+                    "- When researching a specific company, call OwnershipResearcher, FociResearcher, and WebResearcher **in parallel** for fastest results.\n"
                     "- Use DiagramAssistant when a diagram, visualization, or computed example would improve clarity.\n\n"
                     "Synthesize all findings into a clear, structured markdown report."
                 ),
@@ -459,9 +666,53 @@ def _build_task(message: str, conversation_log: list[dict]) -> str:
     return f"Previous conversation:\n{history}\n\nCurrent task: {message}"
 
 
+def _get_active_session() -> SessionState | None:
+    session_key = _current_session_key.get()
+    if not session_key:
+        return None
+    return _sessions.get(session_key)
+
+
+def _summarize_text(text: str | None, limit: int = 200) -> str:
+    if not text:
+        return ""
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return f"{cleaned[:limit].rstrip()}…"
+
+
+def _emit_event(payload: dict) -> None:
+    session = _get_active_session()
+    if session is None or session.event_queue is None:
+        return
+    try:
+        session.event_queue.put_nowait(payload)
+    except asyncio.QueueFull:
+        log.debug("[fanout] Event queue full; dropping event: %s", payload.get("type"))
+
+
 def _sse(payload: dict) -> str:
     """Format a dict as a single SSE data line."""
     return f"data: {json.dumps(payload)}\n\n"
+
+
+def _tool_call_to_dict(tool_call: Any) -> dict[str, Any]:
+    tool_type = getattr(tool_call, "type", None)
+    data: dict[str, Any] = {"type": tool_type}
+    tool_id = getattr(tool_call, "id", None)
+    if tool_id is not None:
+        data["id"] = tool_id
+    function = getattr(tool_call, "function", None)
+    if function is not None:
+        data["name"] = getattr(function, "name", None)
+        data["arguments"] = getattr(function, "arguments", None)
+    azure_search = getattr(tool_call, "azure_ai_search", None)
+    if azure_search is not None:
+        data["azure_ai_search"] = {
+            "output": _summarize_text(str(getattr(azure_search, "output", "")), 300)
+        }
+    return data
 
 
 async def _run_workflow_stream(
@@ -470,6 +721,11 @@ async def _run_workflow_stream(
     session: SessionState,
     is_continuation: bool = False,
     status_queue: "asyncio.Queue[dict] | None" = None,
+    user_oid: str = "",
+    user_name: str = "",
+    thread_id: str = "",
+    query: str = "",
+    mode: str = "",
 ) -> AsyncGenerator[str, None]:
     """Drive a Magentic workflow and yield SSE strings.
 
@@ -479,14 +735,18 @@ async def _run_workflow_stream(
     during the long silent gap while the manager calls the LLM for fact gathering
     and planning.
 
-    Emits:
-      {"type": "status",       "text": "..."}
-      {"type": "agent_output", "executor_id": "...", "text": "...", "new_speaker": bool}
-      {"type": "orchestrator", "event": "plan_created"|"replanned", "text": "..."}
-      {"type": "progress",     ...ledger fields...}
-      {"type": "plan_review",  "request_id": "...", "plan": "..."}  — then stops
-      {"type": "complete",     "reply": "..."}
-      {"type": "error",        "detail": "..."}
+        Emits:
+            {"type": "status",       "text": "..."}
+            {"type": "agent_invoked","agent": "...", "timestamp": ...}
+            {"type": "agent_output", "executor_id": "...", "text": "...", "new_speaker": bool}
+            {"type": "orchestrator", "event": "plan_created"|"replanned", "text": "..."}
+            {"type": "progress",     ...ledger fields...}
+            {"type": "tool_invoked", "tool": "...", "query": "..."}
+            {"type": "tool_completed", "tool": "...", "summary": "..."}
+            {"type": "tool_failed", "tool": "...", "error": "..."}
+            {"type": "plan_review",  "request_id": "...", "plan": "..."}  — then stops
+            {"type": "complete",     "reply": "..."}
+            {"type": "error",        "detail": "..."}
     """
     round_count = 0
     t_start = time.perf_counter()
@@ -494,12 +754,18 @@ async def _run_workflow_stream(
     log.debug("[magentic] workflow START (%s)", phase)
 
     def _drain_queue() -> list[str]:
-        """Return SSE strings for any pending status updates (non-blocking)."""
+        """Return SSE strings for any pending updates (non-blocking)."""
         chunks: list[str] = []
         if status_queue is not None:
             while True:
                 try:
                     chunks.append(_sse(status_queue.get_nowait()))
+                except asyncio.QueueEmpty:
+                    break
+        if session.event_queue is not None:
+            while True:
+                try:
+                    chunks.append(_sse(session.event_queue.get_nowait()))
                 except asyncio.QueueEmpty:
                     break
         return chunks
@@ -558,6 +824,11 @@ async def _run_workflow_stream(
                 # ── Status: which agent is being invoked ────────────────────
                 elif event.type == "executor_invoked" and event.executor_id:
                     yield _sse({"type": "status", "text": f"{event.executor_id} is working…"})
+                    yield _sse({
+                        "type": "agent_invoked",
+                        "agent": event.executor_id,
+                        "timestamp": time.time(),
+                    })
 
                 # ── Streaming agent output ──────────────────────────────────
                 elif event.type == "output" and isinstance(event.data, AgentResponseUpdate):
@@ -638,6 +909,11 @@ async def _run_workflow_stream(
                         pending_event=event,
                         session_key=session_key,
                         status_queue=status_queue,
+                        user_oid=user_oid,
+                        user_name=user_name,
+                        thread_id=thread_id,
+                        query=query,
+                        mode=mode,
                     )
                     progress = (
                         event_data.current_progress.to_dict()
@@ -666,6 +942,23 @@ async def _run_workflow_stream(
                         round_count, elapsed,
                     )
                     yield _sse({"type": "complete", "reply": reply})
+                    
+                    # Store report in Cosmos DB only for magentic mode
+                    if reply and user_oid and thread_id and mode == "magentic":
+                        # Generate title for the report
+                        report_title = await _generate_report_title(query, reply)
+                        
+                        await _store_report(
+                            user_oid=user_oid,
+                            user_name=user_name,
+                            thread_id=thread_id,
+                            timestamp=time.time(),
+                            query=query,
+                            mode="magentic",
+                            agent_used="MagenticManager",
+                            final_report=reply,
+                            report_title=report_title,
+                        )
 
                 # Schedule the next event fetch
                 next_task = asyncio.create_task(aiter.__anext__())
@@ -698,6 +991,8 @@ async def lifespan(app: FastAPI):
     await _web_client.close()
     await _diagram_client.close()
     await _foci_client.close()
+    if _cosmos_client is not None:
+        await _cosmos_client.close()
     await _credential.close()
 
 
@@ -830,7 +1125,10 @@ async def chat(
     log.warning("[chat] Received mode: %s (type: %s)", body.mode, type(body.mode))
 
     user_oid = token.claims.get("oid", token.sub)
+    user_name = token.claims.get("name") or token.claims.get("preferred_username", "Unknown")
     session = _get_or_create_session(user_oid, body.thread_id)
+    user_name = token.claims.get("name") or token.claims.get("preferred_username", "Unknown")
+    session_key = f"{user_oid}:{body.thread_id}"
     session.conversation_log.append({"role": "user", "text": body.message})
 
     task = _build_task(body.message, session.conversation_log[:-1])
@@ -838,10 +1136,25 @@ async def chat(
     if body.mode == "simple":
         async def simple_stream():
             reply_holder: dict[str, str | None] = {"reply": None}
+            context_token = _current_session_key.set(session_key)
+            session.event_queue = asyncio.Queue()
             try:
                 log.warning("[simple_stream] Starting SimpleAI run with task: %s", task[:100])
                 yield _sse({"type": "status", "text": "SimpleAI is thinking..."})
-                result = await session.simple_agent.run(task)
+                run_task = asyncio.create_task(session.simple_agent.run(task))
+                while True:
+                    if session.event_queue is not None:
+                        try:
+                            while True:
+                                yield _sse(session.event_queue.get_nowait())
+                        except asyncio.QueueEmpty:
+                            pass
+
+                    done, _ = await asyncio.wait({run_task}, timeout=0.05)
+                    if done:
+                        result = run_task.result()
+                        break
+
                 log.warning("[simple_stream] SimpleAI agent returned: %s (type: %s)", result, type(result))
                 reply = _extract_reply_text(result)
                 log.warning("[simple_stream] Extracted reply: %s", reply)
@@ -864,6 +1177,8 @@ async def chat(
                 log.error("[simple_stream] Exception: %s", exc, exc_info=True)
                 yield _sse({"type": "error", "detail": str(exc)})
             finally:
+                session.event_queue = None
+                _current_session_key.reset(context_token)
                 if reply_holder["reply"] is not None:
                     session.conversation_log.append({
                         "role": "assistant",
@@ -877,14 +1192,30 @@ async def chat(
 
     async def event_stream():
         reply = None
-        async for chunk in _run_workflow_stream(workflow, task, session, status_queue=status_queue):
-            yield chunk
-            try:
-                parsed = json.loads(chunk.removeprefix("data: ").strip())
-                if parsed.get("type") == "complete":
-                    reply = parsed.get("reply", "")
-            except Exception:
-                pass
+        context_token = _current_session_key.set(session_key)
+        session.event_queue = asyncio.Queue()
+        try:
+            async for chunk in _run_workflow_stream(
+                workflow,
+                task,
+                session,
+                status_queue=status_queue,
+                user_oid=user_oid,
+                user_name=user_name,
+                thread_id=body.thread_id,
+                query=body.message,
+                mode=body.mode,
+            ):
+                yield chunk
+                try:
+                    parsed = json.loads(chunk.removeprefix("data: ").strip())
+                    if parsed.get("type") == "complete":
+                        reply = parsed.get("reply", "")
+                except Exception:
+                    pass
+        finally:
+            session.event_queue = None
+            _current_session_key.reset(context_token)
         if reply is not None:
             session.conversation_log.append({"role": "assistant", "text": reply})
 
@@ -921,17 +1252,33 @@ async def review_plan(
 
     async def event_stream():
         reply = None
-        async for chunk in _run_workflow_stream(
-            pending.workflow, responses, session, is_continuation=True,
-            status_queue=pending.status_queue,
-        ):
-            yield chunk
-            try:
-                parsed = json.loads(chunk.removeprefix("data: ").strip())
-                if parsed.get("type") == "complete":
-                    reply = parsed.get("reply", "")
-            except Exception:
-                pass
+        context_token = _current_session_key.set(session_key)
+        if session is not None:
+            session.event_queue = asyncio.Queue()
+        try:
+            async for chunk in _run_workflow_stream(
+                pending.workflow,
+                responses,
+                session,
+                is_continuation=True,
+                status_queue=pending.status_queue,
+                user_oid=pending.user_oid or user_oid,
+                user_name=pending.user_name or user_name,
+                thread_id=pending.thread_id or body.thread_id,
+                query=pending.query,
+                mode=pending.mode,
+            ):
+                yield chunk
+                try:
+                    parsed = json.loads(chunk.removeprefix("data: ").strip())
+                    if parsed.get("type") == "complete":
+                        reply = parsed.get("reply", "")
+                except Exception:
+                    pass
+        finally:
+            if session is not None:
+                session.event_queue = None
+            _current_session_key.reset(context_token)
         if reply is not None and session is not None:
             session.conversation_log.append({"role": "assistant", "text": reply})
 

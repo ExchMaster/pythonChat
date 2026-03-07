@@ -14,3 +14,5 @@ fastapi-azure-auth>=5.0.0
 edgartools
 # Async HTTP client used by /call-function-app backend proxy route
 httpx>=0.27.0
+# Azure Cosmos DB for persistent report storage
+azure-cosmos>=4.9.0

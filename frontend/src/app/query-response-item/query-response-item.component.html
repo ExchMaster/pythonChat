@@ -1,0 +1,27 @@
+<div class="query-response-item">
+  <div class="query-header">
+    <div class="timestamp">{{ formatTime(queryItem.timestamp) }}</div>
+    <div class="query-text">{{ queryItem.query }}</div>
+  </div>
+
+  <div class="response-container">
+    <div class="summary" *ngIf="hasSummary()">
+      <strong>Summary:</strong>
+      <p>{{ queryItem.summary }}</p>
+    </div>
+
+    <div class="toggles">
+      <button
+        *ngIf="hasFullOutput()"
+        class="toggle-button"
+        (click)="toggleFullOutput($event)"
+      >
+        {{ showFullOutput ? '▼ Hide full output' : '▶ Show full output' }}
+      </button>
+    </div>
+
+    <div class="full-output" *ngIf="showFullOutput && hasFullOutput()">
+      <pre><code>{{ queryItem.fullOutput }}</code></pre>
+    </div>
+  </div>
+</div>

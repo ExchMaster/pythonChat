@@ -5,6 +5,7 @@ import { Subscription } from 'rxjs';
 import { MsalService } from '@azure/msal-angular';
 import { MarkdownModule } from 'ngx-markdown';
 import { ChatService, SseEvent, OrchestratorEvent, ProgressEvent } from '../services/chat.service';
+import { FanoutDashboardComponent, DashboardEvent } from '../fanout-dashboard/fanout-dashboard.component';
 import { environment } from '../../environments/environment';
 
 export interface Message {
@@ -19,7 +20,7 @@ export interface StreamingBlock {
 
 @Component({
   selector: 'app-chat',
-  imports: [CommonModule, FormsModule, MarkdownModule],
+  imports: [CommonModule, FormsModule, MarkdownModule, FanoutDashboardComponent],
   templateUrl: './chat.component.html',
   styleUrl: './chat.component.css',
 })
@@ -40,8 +41,12 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
   isReplanning = false;     // true briefly when stall triggers a replan
   nextSpeaker = '';         // from progress ledger — who acts next
   instruction = '';         // from progress ledger — what they must do
+  currentAgent = '';        // track active agent to associate tool events
 
   chatMode: 'magentic' | 'simple' = 'simple';
+  showDashboard = false;
+  dashboardWidth = 720;
+  dashboardEvents: DashboardEvent[] = [];
 
   // Plan review gate
   isAwaitingReview = false;
@@ -54,6 +59,29 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
   isCallingViaApi = false;
 
   private streamSub?: Subscription;
+  private isResizingDashboard = false;
+
+  private readonly minDashboardWidth = 360;
+  private readonly maxDashboardWidth = 1000;
+
+  private readonly onDashboardResize = (event: MouseEvent): void => {
+    if (!this.isResizingDashboard) return;
+    const viewportWidth = window.innerWidth;
+    const desiredWidth = viewportWidth - event.clientX;
+    this.dashboardWidth = Math.max(
+      this.minDashboardWidth,
+      Math.min(this.maxDashboardWidth, desiredWidth)
+    );
+    this.cdr.detectChanges();
+  };
+
+  private readonly stopDashboardResize = (): void => {
+    if (!this.isResizingDashboard) return;
+    this.isResizingDashboard = false;
+    document.removeEventListener('mousemove', this.onDashboardResize);
+    document.removeEventListener('mouseup', this.stopDashboardResize);
+    localStorage.setItem('dashboard_width', String(this.dashboardWidth));
+  };
 
   constructor(
     private chatService: ChatService,
@@ -77,6 +105,17 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
         account.name?.split(' ')[0] ||
         account.username.split('@')[0];
     }
+
+    const dashboardPref = localStorage.getItem('show_dashboard');
+    this.showDashboard = dashboardPref === 'true';
+
+    const savedWidth = Number(localStorage.getItem('dashboard_width'));
+    if (!Number.isNaN(savedWidth) && savedWidth > 0) {
+      this.dashboardWidth = Math.max(
+        this.minDashboardWidth,
+        Math.min(this.maxDashboardWidth, savedWidth)
+      );
+    }
   }
 
   ngAfterViewChecked(): void {
@@ -85,6 +124,8 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
 
   ngOnDestroy(): void {
     this.streamSub?.unsubscribe();
+    document.removeEventListener('mousemove', this.onDashboardResize);
+    document.removeEventListener('mouseup', this.stopDashboardResize);
   }
 
   logout(): void {
@@ -94,6 +135,18 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
   toggleMode(): void {
     this.chatMode = this.chatMode === 'simple' ? 'magentic' : 'simple';
     console.log('[toggleMode] New mode:', this.chatMode);
+  }
+
+  toggleDashboard(): void {
+    this.showDashboard = !this.showDashboard;
+    localStorage.setItem('show_dashboard', String(this.showDashboard));
+  }
+
+  startDashboardResize(event: MouseEvent): void {
+    event.preventDefault();
+    this.isResizingDashboard = true;
+    document.addEventListener('mousemove', this.onDashboardResize);
+    document.addEventListener('mouseup', this.stopDashboardResize);
   }
 
   async callFunctionApp(): Promise<void> {
@@ -218,12 +271,15 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
 
       case 'status':
         this.statusText = event.text;
+        this.addDashboardEvent('status', event.text, undefined, (event as any).timestamp, 'System');
         break;
 
       case 'orchestrator': {
         const oe = event as OrchestratorEvent;
         this.isReplanning = oe.event === 'replanned';
         this.statusText = oe.event === 'plan_created' ? '🧠 Plan created — executing…' : '🔁 Replanning — adjusting approach…';
+        const title = oe.event === 'plan_created' ? 'Plan created' : 'Plan revised';
+        this.addDashboardEvent('orchestrator', title, undefined, (event as any).timestamp, 'Manager');
         break;
       }
 
@@ -240,8 +296,20 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
             ? `➡️ ${pe.next_speaker}: ${pe.instruction}`
             : pe.instruction;
         }
+        this.addDashboardEvent(
+          'progress',
+          pe.next_speaker ? `Next: ${pe.next_speaker}` : 'Progress update',
+          pe.instruction,
+          (event as any).timestamp,
+          pe.next_speaker || 'Manager',
+        );
         break;
       }
+
+      case 'agent_invoked':
+        this.currentAgent = event.agent || '';
+        this.addDashboardEvent('agent_invoked', `${event.agent} invoked`, undefined, event.timestamp, event.agent);
+        break;
 
       case 'agent_output':
         if (event.new_speaker) {
@@ -250,6 +318,7 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
             ...this.streamingBlocks,
             { speakerName: event.executor_id, text: '' },
           ];
+          this.addDashboardEvent('agent_output', `${event.executor_id} responding`, undefined, (event as any).timestamp, event.executor_id);
         } else if (event.text && this.streamingBlocks.length > 0) {
           // Append chunk to the current speaker's block
           const blocks = [...this.streamingBlocks];
@@ -259,6 +328,44 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
         }
         break;
 
+      case 'tool_invoked':
+        this.addDashboardEvent(
+          'tool_invoked',
+          `${event.tool} invoked`,
+          event.query,
+          event.timestamp,
+          (event as any).agent || this.currentAgent || 'System',
+          event.tool,
+          event.query,
+        );
+        break;
+
+      case 'tool_completed':
+        this.addDashboardEvent(
+          'tool_completed',
+          `${event.tool} completed`,
+          event.summary,
+          event.timestamp,
+          (event as any).agent || this.currentAgent || 'System',
+          event.tool,
+          event.query,
+          event.summary,
+          event.summary,
+        );
+        break;
+
+      case 'tool_failed':
+        this.addDashboardEvent(
+          'tool_failed',
+          `${event.tool} failed`,
+          event.error,
+          event.timestamp,
+          (event as any).agent || this.currentAgent || 'System',
+          event.tool,
+          event.query,
+        );
+        break;
+
       case 'plan_review':
         // Pause execution — show the plan review gate
         this.pendingPlanText = event.plan;
@@ -266,6 +373,7 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
         this.isAwaitingReview = true;
         this.isStreaming = false;
         this.loading = false;
+        this.addDashboardEvent('plan_review', 'Plan review required', 'Awaiting your approval', (event as any).timestamp, 'Manager');
         break;
 
       case 'complete':
@@ -275,7 +383,9 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
         this.isReplanning = false;
         this.nextSpeaker = '';
         this.instruction = '';
+        this.currentAgent = '';
         this.isStreaming = false;
+        this.addDashboardEvent('complete', 'Response complete', undefined, (event as any).timestamp, 'System');
         this.focusInput();
         break;
 
@@ -284,8 +394,10 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
         this.streamingBlocks = [];
         this.statusText = '';
         this.isReplanning = false;
+        this.currentAgent = '';
         this.isStreaming = false;
         this.loading = false;
+        this.addDashboardEvent('error', 'Stream error', event.detail, (event as any).timestamp, 'System');
         break;
     }
     this.cdr.detectChanges();
@@ -298,10 +410,39 @@ export class ChatComponent implements OnInit, AfterViewChecked, OnDestroy {
     this.isReplanning = false;
     this.nextSpeaker = '';
     this.instruction = '';
+    this.currentAgent = '';
     this.isStreaming = false;
     this.isAwaitingReview = false;
     this.loading = false;
+    this.addDashboardEvent('error', 'Stream error', err.message, undefined, 'System');
     this.cdr.detectChanges();
+  }
+
+  private addDashboardEvent(
+    type: string,
+    title: string,
+    detail?: string,
+    timestamp?: number,
+    agent?: string,
+    tool?: string,
+    query?: string,
+    summary?: string,
+    fullOutput?: string,
+  ): void {
+    const ts = timestamp ?? Date.now() / 1000;
+    const newEvent: DashboardEvent = {
+      type,
+      title,
+      detail,
+      timestamp: ts,
+      agent,
+      tool,
+      query,
+      summary,
+      fullOutput,
+      mode: this.chatMode,
+    };
+    this.dashboardEvents = [newEvent, ...this.dashboardEvents].slice(0, 200);
   }
 
   // ---------------------------------------------------------------------------

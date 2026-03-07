@@ -16,7 +16,7 @@ import { filter, takeUntil } from 'rxjs/operators';
     </ng-container>
     <ng-template #loginView>
       <div class="login-shell">
-        <h1>Python Chat</h1>
+        <h1>FOCI Chat</h1>
         <p>Sign in with your Microsoft account to continue.</p>
         <button (click)="login()" [disabled]="authInProgress">Sign in</button>
       </div>

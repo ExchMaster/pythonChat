@@ -1,0 +1,78 @@
+.agent-section {
+  margin-bottom: 16px;
+  border-radius: 6px;
+  background: #fafbfc;
+  border-left: 3px solid #3b82f6;
+  overflow: hidden;
+}
+
+.agent-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+  background: linear-gradient(to right, #f0f4ff, #ffffff);
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  transition: background-color 0.2s;
+}
+
+.agent-header:hover {
+  background: linear-gradient(to right, #e8ecff, #f5f5f5);
+}
+
+.chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+  transition: transform 0.2s ease-in-out;
+}
+
+.chevron::before {
+  content: '▶';
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.chevron.expanded::before {
+  transform: rotate(90deg);
+}
+
+.agent-name {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: #1f2937;
+  flex: 1;
+}
+
+.event-badge {
+  display: inline-block;
+  background: #3b82f6;
+  color: white;
+  border-radius: 12px;
+  padding: 2px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  min-width: 24px;
+  text-align: center;
+}
+
+.agent-content {
+  max-height: 0;
+  overflow: hidden;
+  transition: max-height 0.3s ease-in-out;
+}
+
+.agent-content.expanded {
+  max-height: 2000px;
+}
+
+.sub-agents-container {
+  padding: 12px 16px;
+  background: #ffffff;
+}

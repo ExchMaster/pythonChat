@@ -6,15 +6,43 @@
   font-family: system-ui, sans-serif;
 }
 
+.layout-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8px minmax(360px, var(--dashboard-width, 720px));
+  width: 100%;
+  height: 100vh;
+}
+
+.layout-shell.dashboard-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .chat-shell {
   display: flex;
   flex-direction: column;
   width: 100%;
-  max-width: 800px;
-  margin: 0 auto;
   height: 100vh;
   background: #fff;
   box-shadow: 0 0 24px rgba(0,0,0,.08);
+}
+
+.dashboard-shell {
+  height: 100vh;
+  background: #f7f8fb;
+}
+
+.resize-handle {
+  width: 8px;
+  height: 100vh;
+  cursor: col-resize;
+  background: linear-gradient(to right, #d8dbe5, #e7eaf1);
+  border-left: 1px solid #cfd4df;
+  border-right: 1px solid #cfd4df;
+  transition: background 0.12s ease;
+}
+
+.resize-handle:hover {
+  background: linear-gradient(to right, #c3d2f0, #d7e1f6);
 }
 
 .chat-header {
@@ -37,6 +65,22 @@
 .chat-header .thread {
   font-size: .75rem;
   opacity: .8;
+}
+
+.dashboard-toggle {
+  font-size: .75rem;
+  padding: 3px 10px;
+  border-radius: 4px;
+  border: 1px solid rgba(255,255,255,.6);
+  background: rgba(255,255,255,.15);
+  color: #fff;
+  cursor: pointer;
+  opacity: .9;
+}
+
+.dashboard-toggle:hover {
+  background: rgba(255,255,255,.3);
+  opacity: 1;
 }
 
 .mode-toggle {
@@ -129,6 +173,12 @@
 .func-btn:disabled {
   opacity: .5;
   cursor: default;
+}
+
+@media (max-width: 1200px) {
+  .layout-shell {
+    grid-template-columns: minmax(0, 1fr) 6px minmax(320px, var(--dashboard-width, 520px));
+  }
 }
 
 .message-list {

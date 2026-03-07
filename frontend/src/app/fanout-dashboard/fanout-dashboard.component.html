@@ -1,0 +1,46 @@
+<section class="fanout-panel">
+  <header class="fanout-header">
+    <span>Activity Feed</span>
+  </header>
+
+  <div class="fanout-body" *ngIf="events.length > 0; else emptyState">
+    <!-- Hierarchical Agents Section (SimpleAI) -->
+    <div class="hierarchical-agents-section" *ngIf="hierarchicalAgents.length > 0">
+      <app-agent-section
+        *ngFor="let agent of hierarchicalAgents; trackBy: trackByAgent"
+        [agentConfig]="getAgentConfig(agent.name)"
+        [agentData]="agent"
+      ></app-agent-section>
+    </div>
+
+    <!-- Legacy Flat Agents Section (Other Activity) -->
+    <div class="legacy-agents-section" *ngIf="legacyAgents.length > 0">
+      <div class="legacy-divider" *ngIf="hierarchicalAgents.length > 0">
+        <span>Other Activity</span>
+      </div>
+
+      <div *ngFor="let group of legacyAgents; trackBy: trackByGroup" class="agent-section">
+        <div class="agent-header" (click)="toggleAgent(group.agent)">
+          <span class="chevron" [class.expanded]="isExpanded(group.agent)">▶</span>
+          <span class="agent-name">{{ group.agent }}</span>
+          <span class="event-count">{{ group.events.length }}</span>
+        </div>
+        
+        <div class="agent-events" *ngIf="isExpanded(group.agent)">
+          <div *ngFor="let evt of group.events" class="fanout-item" [class]="'type-' + evt.type">
+            <div class="fanout-meta">
+              <span class="fanout-time">{{ formatTime(evt.timestamp) }}</span>
+              <span class="fanout-type">{{ evt.type }}</span>
+            </div>
+            <div class="fanout-title">{{ evt.title }}</div>
+            <div class="fanout-detail" *ngIf="evt.detail">{{ evt.detail }}</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <ng-template #emptyState>
+    <div class="fanout-empty">No activity yet.</div>
+  </ng-template>
+</section>
